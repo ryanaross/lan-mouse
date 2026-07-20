@@ -8,62 +8,29 @@ use input_event::{Event, KeyboardEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
-#[cfg(windows)]
-mod windows;
-
-#[cfg(x11)]
-mod x11;
-
-#[cfg(wlroots)]
-mod wlroots;
-
-#[cfg(rdp)]
-mod xdg_desktop_portal;
-
 #[cfg(libei)]
 mod libei;
-
-#[cfg(target_os = "macos")]
-mod macos;
 
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
+/// pure, platform-agnostic key/scroll remaps applied by the libei backend
+mod remap;
 
 pub type EmulationHandle = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
-    #[cfg(wlroots)]
-    Wlroots,
     #[cfg(libei)]
     Libei,
-    #[cfg(rdp)]
-    Xdp,
-    #[cfg(x11)]
-    X11,
-    #[cfg(windows)]
-    Windows,
-    #[cfg(target_os = "macos")]
-    MacOs,
     Dummy,
 }
 
 impl Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(wlroots)]
-            Backend::Wlroots => write!(f, "wlroots"),
             #[cfg(libei)]
             Backend::Libei => write!(f, "libei"),
-            #[cfg(rdp)]
-            Backend::Xdp => write!(f, "xdg-desktop-portal"),
-            #[cfg(x11)]
-            Backend::X11 => write!(f, "X11"),
-            #[cfg(windows)]
-            Backend::Windows => write!(f, "windows"),
-            #[cfg(target_os = "macos")]
-            Backend::MacOs => write!(f, "macos"),
             Backend::Dummy => write!(f, "dummy"),
         }
     }
@@ -78,18 +45,8 @@ pub struct InputEmulation {
 impl InputEmulation {
     async fn with_backend(backend: Backend) -> Result<InputEmulation, EmulationCreationError> {
         let emulation: Box<dyn Emulation> = match backend {
-            #[cfg(wlroots)]
-            Backend::Wlroots => Box::new(wlroots::WlrootsEmulation::new()?),
             #[cfg(libei)]
             Backend::Libei => Box::new(libei::LibeiEmulation::new().await?),
-            #[cfg(x11)]
-            Backend::X11 => Box::new(x11::X11Emulation::new()?),
-            #[cfg(rdp)]
-            Backend::Xdp => Box::new(xdg_desktop_portal::DesktopPortalEmulation::new().await?),
-            #[cfg(windows)]
-            Backend::Windows => Box::new(windows::WindowsEmulation::new()?),
-            #[cfg(target_os = "macos")]
-            Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
         Ok(Self {
@@ -109,18 +66,8 @@ impl InputEmulation {
         }
 
         for backend in [
-            #[cfg(wlroots)]
-            Backend::Wlroots,
             #[cfg(libei)]
             Backend::Libei,
-            #[cfg(rdp)]
-            Backend::Xdp,
-            #[cfg(x11)]
-            Backend::X11,
-            #[cfg(windows)]
-            Backend::Windows,
-            #[cfg(target_os = "macos")]
-            Backend::MacOs,
             Backend::Dummy,
         ] {
             match Self::with_backend(backend).await {
@@ -237,4 +184,75 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pressing keys should be tracked per-handle, redundant presses
+    /// suppressed, and `release_keys` should drain them — the logic that
+    /// prevents phantom-held keys on the receiver. Uses the always-present
+    /// `Dummy` backend so no real hardware/permissions are involved.
+    #[tokio::test]
+    async fn dummy_backend_tracks_and_releases_stuck_keys() {
+        let mut emu = InputEmulation::new(Some(Backend::Dummy))
+            .await
+            .expect("dummy backend");
+        let handle: EmulationHandle = 1;
+        assert!(emu.create(handle).await);
+        assert!(!emu.has_pressed_keys(handle));
+
+        // press two distinct keys
+        for key in [30u32, 42u32] {
+            emu.consume(
+                Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key,
+                    state: 1,
+                }),
+                handle,
+            )
+            .await
+            .expect("consume");
+        }
+        assert!(emu.has_pressed_keys(handle), "keys should be tracked");
+
+        // a redundant second press of an already-pressed key is suppressed
+        // (update_pressed_keys returns false); still exactly the same set held
+        assert!(!emu.update_pressed_keys(handle, 30, 1));
+
+        // releasing drains every tracked key
+        emu.release_keys(handle).await.expect("release");
+        assert!(
+            !emu.has_pressed_keys(handle),
+            "no keys should remain pressed after release_keys"
+        );
+    }
+
+    /// `terminate` must release keys on all handles (destroying them), so a
+    /// stuck modifier can't outlive the emulation.
+    #[tokio::test]
+    async fn terminate_releases_all_handles() {
+        let mut emu = InputEmulation::new(Some(Backend::Dummy))
+            .await
+            .expect("dummy backend");
+        let handle: EmulationHandle = 7;
+        emu.create(handle).await;
+        emu.consume(
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: 103,
+                state: 1,
+            }),
+            handle,
+        )
+        .await
+        .expect("consume");
+        assert!(emu.has_pressed_keys(handle));
+
+        emu.terminate().await;
+        // handle is gone; an unknown handle reports no pressed keys
+        assert!(!emu.has_pressed_keys(handle));
+    }
 }

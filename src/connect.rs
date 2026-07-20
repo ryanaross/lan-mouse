@@ -308,3 +308,132 @@ async fn disconnect(
     let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
     log::info!("active connections: {active:?}");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto;
+    use crate::listen::{LanMouseListener, ListenEvent};
+    use futures::StreamExt;
+    use input_event::{Event, PointerEvent};
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    // These exercise the real DTLS stack over loopback (no hardware). The
+    // listener uses spawn_local, so everything runs inside a LocalSet.
+    async fn in_local_set<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::task::LocalSet::new().run_until(fut).await
+    }
+
+    /// A captured event, sent by an authorized peer, must survive DTLS +
+    /// fingerprint auth and arrive decoded at the listener.
+    #[tokio::test]
+    async fn authorized_event_survives_dtls_and_auth() {
+        in_local_set(async {
+            let server_cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+            let client_cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+            let client_fp = crypto::certificate_fingerprint(&client_cert);
+
+            let mut authorized = HashMap::new();
+            authorized.insert(client_fp.clone(), "test-client".to_owned());
+            let authorized = Arc::new(RwLock::new(authorized));
+
+            let port = 48123u16;
+            let mut listener = LanMouseListener::new(port, server_cert, authorized)
+                .await
+                .expect("listener");
+
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let (conn, _) = super::connect(addr, client_cert)
+                .await
+                .map_err(|(_, e)| e)
+                .expect("client connect");
+
+            let motion = ProtoEvent::Input(Event::Pointer(PointerEvent::Motion {
+                time: 42,
+                dx: 3.0,
+                dy: -4.0,
+            }));
+            for ev in [ProtoEvent::Hello { commit: *b"testtest" }, motion] {
+                let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ev.into();
+                conn.send(&buf[..len]).await.expect("send");
+            }
+
+            let mut got_accept = false;
+            let mut got_motion = false;
+            for _ in 0..12 {
+                match tokio::time::timeout(Duration::from_secs(3), listener.next()).await {
+                    Ok(Some(ListenEvent::Accept { fingerprint, .. })) => {
+                        assert_eq!(fingerprint, client_fp);
+                        got_accept = true;
+                    }
+                    Ok(Some(ListenEvent::Msg {
+                        event: ProtoEvent::Input(e),
+                        ..
+                    })) => {
+                        assert_eq!(
+                            e,
+                            Event::Pointer(PointerEvent::Motion {
+                                time: 42,
+                                dx: 3.0,
+                                dy: -4.0
+                            })
+                        );
+                        got_motion = true;
+                        break;
+                    }
+                    Ok(Some(_)) => continue, // Accept already handled / Hello msg
+                    Ok(None) => break,
+                    Err(_) => break, // timed out
+                }
+            }
+            listener.terminate().await;
+            assert!(got_accept, "listener should accept the authorized client");
+            assert!(got_motion, "the motion event should survive the wire + auth");
+        })
+        .await;
+    }
+
+    /// A peer whose fingerprint isn't in the allow-list must be rejected, and
+    /// the listener must surface the rejected fingerprint.
+    #[tokio::test]
+    async fn unauthorized_client_is_rejected() {
+        in_local_set(async {
+            let server_cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+            let client_cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+            let client_fp = crypto::certificate_fingerprint(&client_cert);
+
+            // empty allow-list => this client is not authorized
+            let authorized = Arc::new(RwLock::new(HashMap::new()));
+
+            let port = 48124u16;
+            let mut listener = LanMouseListener::new(port, server_cert, authorized)
+                .await
+                .expect("listener");
+
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            // the handshake is expected to fail (server rejects the cert)
+            let _ = super::connect(addr, client_cert).await;
+
+            let mut rejected = None;
+            for _ in 0..12 {
+                match tokio::time::timeout(Duration::from_secs(3), listener.next()).await {
+                    Ok(Some(ListenEvent::Rejected { fingerprint })) => {
+                        rejected = Some(fingerprint);
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            listener.terminate().await;
+            assert_eq!(
+                rejected.as_deref(),
+                Some(client_fp.as_str()),
+                "an unauthorized fingerprint should be reported as Rejected"
+            );
+        })
+        .await;
+    }
+}

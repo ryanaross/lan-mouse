@@ -15,20 +15,8 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod error;
 
-#[cfg(libei)]
-mod libei;
-
 #[cfg(target_os = "macos")]
 mod macos;
-
-#[cfg(layer_shell)]
-mod layer_shell;
-
-#[cfg(windows)]
-mod windows;
-
-#[cfg(x11)]
-mod x11;
 
 /// fallback input capture (does not produce events)
 mod dummy;
@@ -85,14 +73,6 @@ impl Display for Position {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
-    #[cfg(libei)]
-    InputCapturePortal,
-    #[cfg(layer_shell)]
-    LayerShell,
-    #[cfg(x11)]
-    X11,
-    #[cfg(windows)]
-    Windows,
     #[cfg(target_os = "macos")]
     MacOs,
     Dummy,
@@ -101,14 +81,6 @@ pub enum Backend {
 impl Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(libei)]
-            Backend::InputCapturePortal => write!(f, "input-capture-portal"),
-            #[cfg(layer_shell)]
-            Backend::LayerShell => write!(f, "layer-shell"),
-            #[cfg(x11)]
-            Backend::X11 => write!(f, "X11"),
-            #[cfg(windows)]
-            Backend::Windows => write!(f, "windows"),
             #[cfg(target_os = "macos")]
             Backend::MacOs => write!(f, "MacOS"),
             Backend::Dummy => write!(f, "dummy"),
@@ -298,14 +270,6 @@ async fn create_backend(
     CaptureCreationError,
 > {
     match backend {
-        #[cfg(libei)]
-        Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
-        #[cfg(layer_shell)]
-        Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new()?)),
-        #[cfg(x11)]
-        Backend::X11 => Ok(Box::new(x11::X11InputCapture::new()?)),
-        #[cfg(windows)]
-        Backend::Windows => Ok(Box::new(windows::WindowsInputCapture::new())),
         #[cfg(target_os = "macos")]
         Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new().await?)),
         Backend::Dummy => Ok(Box::new(dummy::DummyInputCapture::new())),
@@ -326,18 +290,15 @@ async fn create(
         return b;
     }
 
-    for backend in [
-        #[cfg(libei)]
-        Backend::InputCapturePortal,
-        #[cfg(layer_shell)]
-        Backend::LayerShell,
-        #[cfg(x11)]
-        Backend::X11,
-        #[cfg(windows)]
-        Backend::Windows,
+    // A typed Vec (rather than an array literal) so this compiles when the
+    // list is empty — e.g. the Linux receiver, where only `macos` (absent)
+    // and `dummy` (never auto-probed) exist, so it must set
+    // `capture_backend = "dummy"` explicitly.
+    let backends: Vec<Backend> = vec![
         #[cfg(target_os = "macos")]
         Backend::MacOs,
-    ] {
+    ];
+    for backend in backends {
         match create_backend(backend).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");

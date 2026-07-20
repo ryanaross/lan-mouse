@@ -307,3 +307,111 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::{Event, KeyboardEvent, PointerEvent};
+
+    /// Encode then decode, asserting the encoding fits the fixed wire buffer.
+    fn roundtrip(ev: ProtoEvent) -> ProtoEvent {
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ev.into();
+        assert!(
+            len <= MAX_EVENT_SIZE,
+            "encoded `{ev}` is {len} bytes, over MAX_EVENT_SIZE {MAX_EVENT_SIZE}"
+        );
+        ProtoEvent::try_from(buf).expect("decodable")
+    }
+
+    #[test]
+    fn roundtrips_every_variant() {
+        // ProtoEvent isn't PartialEq, so compare via Display (lossless for
+        // these variants); the numeric-critical ones get explicit checks below.
+        let cases = [
+            ProtoEvent::Enter(Position::Left),
+            ProtoEvent::Enter(Position::Bottom),
+            ProtoEvent::Leave(0xDEAD_BEEF),
+            ProtoEvent::Ack(42),
+            ProtoEvent::Ping,
+            ProtoEvent::Pong(true),
+            ProtoEvent::Pong(false),
+            ProtoEvent::Hello { commit: *b"abcd1234" },
+            ProtoEvent::Input(Event::Pointer(PointerEvent::Motion {
+                time: 7,
+                dx: 12.5,
+                dy: -3.25,
+            })),
+            ProtoEvent::Input(Event::Pointer(PointerEvent::Button {
+                time: 1,
+                button: 0x110, // BTN_LEFT
+                state: 1,
+            })),
+            ProtoEvent::Input(Event::Pointer(PointerEvent::Axis {
+                time: 2,
+                axis: 1,
+                value: -9.0,
+            })),
+            ProtoEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 {
+                axis: 0,
+                value: -120,
+            })),
+            ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 3,
+                key: 30,
+                state: 1,
+            })),
+            ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 1,
+                latched: 2,
+                locked: 3,
+                group: 4,
+            })),
+        ];
+        for ev in cases {
+            let decoded = roundtrip(ev);
+            assert_eq!(format!("{decoded}"), format!("{ev}"), "mismatch for `{ev}`");
+        }
+    }
+
+    #[test]
+    fn motion_f64_values_survive_exactly() {
+        let ev = ProtoEvent::Input(Event::Pointer(PointerEvent::Motion {
+            time: 99,
+            dx: 1.0e-9,
+            dy: 123456.789,
+        }));
+        match roundtrip(ev) {
+            ProtoEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) => {
+                assert_eq!(time, 99);
+                assert_eq!(dx, 1.0e-9);
+                assert_eq!(dy, 123456.789);
+            }
+            other => panic!("expected motion, got `{other}`"),
+        }
+    }
+
+    #[test]
+    fn negative_axis120_survives() {
+        let ev = ProtoEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 {
+            axis: 1,
+            value: -240,
+        }));
+        match roundtrip(ev) {
+            ProtoEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value })) => {
+                assert_eq!(axis, 1);
+                assert_eq!(value, -240);
+            }
+            other => panic!("expected axis120, got `{other}`"),
+        }
+    }
+
+    #[test]
+    fn unknown_event_type_is_rejected() {
+        // Byte 0 is the EventType discriminant. 0xFF is not a known type, so
+        // decode must fail (the recv loops treat that as "skip", which keeps
+        // the protocol forward-compatible) rather than silently mis-parse.
+        let mut buf = [0u8; MAX_EVENT_SIZE];
+        buf[0] = 0xFF;
+        assert!(ProtoEvent::try_from(buf).is_err());
+    }
+}

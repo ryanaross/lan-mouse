@@ -25,21 +25,11 @@ tokio = { version = "1.32.0", features = [
 ] }
 once_cell = "1.19.0"
 
+# This fork only emulates on the Linux/Wayland receiver via libei
+# (xdg-desktop-portal RemoteDesktop). The Mac sender never emulates, so the
+# wlroots/xdp/X11/Windows/macOS backends are gone; a build without the
+# `libei` feature has only the `dummy` backend.
 [target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
-bitflags = "2.6.0"
-wayland-client = { version = "0.31.1", optional = true }
-wayland-protocols = { version = "0.32.1", features = [
-    "client",
-    "staging",
-    "unstable",
-], optional = true }
-wayland-protocols-wlr = { version = "0.3.1", features = [
-    "client",
-], optional = true }
-wayland-protocols-misc = { version = "0.3.1", features = [
-    "client",
-], optional = true }
-x11 = { version = "2.21.0", features = ["xlib", "xtest"], optional = true }
 ashpd = { version = "0.13.9", default-features = false, features = [
     "remote_desktop",
     "screencast",
@@ -47,32 +37,6 @@ ashpd = { version = "0.13.9", default-features = false, features = [
 ], optional = true }
 reis = { version = "0.7.0", features = ["tokio"], optional = true }
 
-[target.'cfg(target_os="macos")'.dependencies]
-bitflags = "2.6.0"
-core-foundation = "0.10.0"
-core-foundation-sys = "0.8.6"
-core-graphics = { version = "0.25.0", features = ["highsierra"] }
-keycode = "1.0.0"
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.2", features = [
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_Foundation",
-    "Win32_Graphics",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
 [features]
-default = ["wlroots", "x11", "remote_desktop_portal", "libei"]
-wlroots = [
-    "dep:wayland-client",
-    "dep:wayland-protocols",
-    "dep:wayland-protocols-wlr",
-    "dep:wayland-protocols-misc",
-]
-x11 = ["dep:x11"]
-remote_desktop_portal = ["dep:ashpd"]
+default = []
 libei = ["dep:reis", "dep:ashpd"]
