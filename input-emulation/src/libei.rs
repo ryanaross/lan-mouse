@@ -32,6 +32,34 @@ use crate::error::EmulationError;
 
 use super::{Emulation, EmulationHandle, error::LibeiEmulationCreationError};
 
+/// Swap Ctrl <-> Super/Meta on emulated key events, matching the old Deskflow
+/// `ctrl = super` per-screen remap so that ⌘ pressed on the (macOS) sender acts
+/// as Ctrl on this Linux desktop, and Ctrl acts as Super.
+const SWAP_CTRL_SUPER: bool = true;
+
+/// Invert emulated scroll direction. macOS "natural" scrolling sends the
+/// opposite sign of what libei/Linux expects, so the wheel feels reversed on
+/// the receiving desktop without this.
+const INVERT_SCROLL: bool = true;
+
+/// Remap Ctrl <-> Super/Meta evdev keycodes when [`SWAP_CTRL_SUPER`] is set.
+fn maybe_swap_ctrl_super(key: u32) -> u32 {
+    if !SWAP_CTRL_SUPER {
+        return key;
+    }
+    const KEY_LEFTCTRL: u32 = 29;
+    const KEY_RIGHTCTRL: u32 = 97;
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_RIGHTMETA: u32 = 126;
+    match key {
+        KEY_LEFTCTRL => KEY_LEFTMETA,
+        KEY_LEFTMETA => KEY_LEFTCTRL,
+        KEY_RIGHTCTRL => KEY_RIGHTMETA,
+        KEY_RIGHTMETA => KEY_RIGHTCTRL,
+        other => other,
+    }
+}
+
 #[derive(Clone, Default)]
 struct Devices {
     pointer: Arc<RwLock<Option<(ei::Device, ei::Pointer)>>>,
@@ -207,6 +235,7 @@ impl Emulation for LibeiEmulation {
                     axis,
                     value,
                 } => {
+                    let value = if INVERT_SCROLL { -value } else { value };
                     let scroll_device = self.devices.scroll.read().unwrap();
                     if let Some((d, s)) = scroll_device.as_ref() {
                         match axis {
@@ -217,6 +246,7 @@ impl Emulation for LibeiEmulation {
                     }
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
+                    let value = if INVERT_SCROLL { -value } else { value };
                     let scroll_device = self.devices.scroll.read().unwrap();
                     if let Some((d, s)) = scroll_device.as_ref() {
                         match axis {
@@ -233,6 +263,7 @@ impl Emulation for LibeiEmulation {
                     key,
                     state,
                 } => {
+                    let key = maybe_swap_ctrl_super(key);
                     let keyboard_device = self.devices.keyboard.read().unwrap();
                     if let Some((d, k)) = keyboard_device.as_ref() {
                         k.key(

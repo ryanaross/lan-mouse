@@ -325,13 +325,20 @@ impl EmulationTask {
             if self.exit_requested.get() {
                 break;
             }
-            // wait for reenable request
+            // Auto-retry after a short delay so emulation self-heals when the
+            // compositor tears down an idle libei/EIS stream (GNOME does this
+            // after a session sits idle), instead of staying disabled until a
+            // manual `enable-emulation`. An explicit Reenable retries
+            // immediately; Terminate still exits.
             loop {
-                match self.request_rx.recv().await.expect("channel closed") {
-                    ProxyRequest::Reenable => break,
-                    ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                match tokio::time::timeout(Duration::from_secs(2), self.request_rx.recv()).await {
+                    Err(_) => break, // idle timeout => recreate emulation
+                    Ok(msg) => match msg.expect("channel closed") {
+                        ProxyRequest::Reenable => break,
+                        ProxyRequest::Terminate => return,
+                        ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
+                        ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    },
                 }
             }
         }
