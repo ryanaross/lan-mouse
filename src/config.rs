@@ -133,6 +133,9 @@ pub enum Command {
 // (which it must set explicitly, since dummy is never auto-probed).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 pub enum CaptureBackend {
+    #[cfg(libei_capture)]
+    #[serde(rename = "input-capture-portal")]
+    InputCapturePortal,
     #[cfg(target_os = "macos")]
     #[serde(rename = "macos")]
     MacOs,
@@ -143,6 +146,8 @@ pub enum CaptureBackend {
 impl Display for CaptureBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(libei_capture)]
+            CaptureBackend::InputCapturePortal => write!(f, "input-capture-portal"),
             #[cfg(target_os = "macos")]
             CaptureBackend::MacOs => write!(f, "MacOS"),
             CaptureBackend::Dummy => write!(f, "dummy"),
@@ -153,6 +158,8 @@ impl Display for CaptureBackend {
 impl From<CaptureBackend> for input_capture::Backend {
     fn from(backend: CaptureBackend) -> Self {
         match backend {
+            #[cfg(libei_capture)]
+            CaptureBackend::InputCapturePortal => Self::InputCapturePortal,
             #[cfg(target_os = "macos")]
             CaptureBackend::MacOs => Self::MacOs,
             CaptureBackend::Dummy => Self::Dummy,
@@ -167,6 +174,9 @@ pub enum EmulationBackend {
     #[cfg(libei_emulation)]
     #[serde(rename = "libei")]
     Libei,
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "macos")]
+    MacOs,
     #[serde(rename = "dummy")]
     Dummy,
 }
@@ -176,6 +186,8 @@ impl From<EmulationBackend> for input_emulation::Backend {
         match backend {
             #[cfg(libei_emulation)]
             EmulationBackend::Libei => Self::Libei,
+            #[cfg(target_os = "macos")]
+            EmulationBackend::MacOs => Self::MacOs,
             EmulationBackend::Dummy => Self::Dummy,
         }
     }
@@ -186,6 +198,8 @@ impl Display for EmulationBackend {
         match self {
             #[cfg(libei_emulation)]
             EmulationBackend::Libei => write!(f, "libei"),
+            #[cfg(target_os = "macos")]
+            EmulationBackend::MacOs => write!(f, "macos"),
             EmulationBackend::Dummy => write!(f, "dummy"),
         }
     }

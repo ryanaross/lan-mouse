@@ -31,6 +31,9 @@ pub enum EmulationCreationError {
     #[cfg(libei)]
     #[error("libei backend: `{0}`")]
     Libei(#[from] LibeiEmulationCreationError),
+    #[cfg(target_os = "macos")]
+    #[error("macos: `{0}`")]
+    MacOs(#[from] MacOSEmulationCreationError),
     #[error("no backend available")]
     NoAvailableBackend,
 }
@@ -60,4 +63,15 @@ pub enum LibeiEmulationCreationError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Reis(#[from] reis::Error),
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Error)]
+pub enum MacOSEmulationCreationError {
+    #[error("could not create event source")]
+    EventSourceCreation,
+    #[error("accessibility permission is required")]
+    AccessibilityPermission,
+    #[error("input control permission is required")]
+    InputControlPermission,
 }

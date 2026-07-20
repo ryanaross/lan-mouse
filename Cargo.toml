@@ -71,4 +71,5 @@ notify = "8.2.0"
 # receiver adds `libei_emulation`.
 [features]
 default = []
+libei_capture = ["input-event/libei", "input-capture/libei"]
 libei_emulation = ["input-event/libei", "input-emulation/libei"]

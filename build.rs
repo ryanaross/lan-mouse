@@ -6,13 +6,18 @@ fn main() {
         .build()
         .expect("shadow build");
 
-    // This fork ships a single custom cfg: `libei_emulation`, the Linux
-    // receiver's only emulation backend. It only applies on non-macOS unix.
+    // Two custom cfgs, both Linux-only (the desktop receiver): `libei_capture`
+    // (desktop->Mac capture) and `libei_emulation` (Mac->desktop emulation).
     let unix = cfg!(unix);
     let macos = cfg!(target_os = "macos");
+    let libei_capture = cfg!(feature = "libei_capture") && unix && !macos;
     let libei_emulation = cfg!(feature = "libei_emulation") && unix && !macos;
 
+    println!("cargo::rustc-check-cfg=cfg(libei_capture)");
     println!("cargo::rustc-check-cfg=cfg(libei_emulation)");
+    if libei_capture {
+        println!("cargo::rustc-cfg=libei_capture");
+    }
     if libei_emulation {
         println!("cargo::rustc-cfg=libei_emulation");
     }

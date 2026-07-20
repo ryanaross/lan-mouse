@@ -15,6 +15,9 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod error;
 
+#[cfg(libei)]
+mod libei;
+
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -73,6 +76,8 @@ impl Display for Position {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
+    #[cfg(libei)]
+    InputCapturePortal,
     #[cfg(target_os = "macos")]
     MacOs,
     Dummy,
@@ -81,6 +86,8 @@ pub enum Backend {
 impl Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(libei)]
+            Backend::InputCapturePortal => write!(f, "input-capture-portal"),
             #[cfg(target_os = "macos")]
             Backend::MacOs => write!(f, "MacOS"),
             Backend::Dummy => write!(f, "dummy"),
@@ -270,6 +277,8 @@ async fn create_backend(
     CaptureCreationError,
 > {
     match backend {
+        #[cfg(libei)]
+        Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
         #[cfg(target_os = "macos")]
         Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new().await?)),
         Backend::Dummy => Ok(Box::new(dummy::DummyInputCapture::new())),
@@ -295,6 +304,8 @@ async fn create(
     // and `dummy` (never auto-probed) exist, so it must set
     // `capture_backend = "dummy"` explicitly.
     let backends: Vec<Backend> = vec![
+        #[cfg(libei)]
+        Backend::InputCapturePortal,
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ];

@@ -8,6 +8,8 @@ pub enum InputCaptureError {
     Capture(#[from] CaptureError),
 }
 
+#[cfg(libei)]
+use ashpd::desktop::ResponseError;
 #[cfg(target_os = "macos")]
 use core_graphics::base::CGError;
 
@@ -19,6 +21,15 @@ pub enum CaptureError {
     EndOfStream,
     #[error("io error: `{0}`")]
     Io(#[from] std::io::Error),
+    #[cfg(libei)]
+    #[error("libei error: `{0}`")]
+    Reis(#[from] reis::Error),
+    #[cfg(libei)]
+    #[error(transparent)]
+    Portal(#[from] ashpd::Error),
+    #[cfg(libei)]
+    #[error("libei disconnected - reason: `{0}`")]
+    Disconnected(String),
     #[cfg(target_os = "macos")]
     #[error("failed to warp mouse cursor: `{0}`")]
     WarpCursor(CGError),
@@ -40,6 +51,9 @@ pub enum CaptureError {
 pub enum CaptureCreationError {
     #[error("no backend available")]
     NoAvailableBackend,
+    #[cfg(libei)]
+    #[error("error creating input-capture-portal backend: `{0}`")]
+    Libei(#[from] LibeiCaptureCreationError),
     #[cfg(target_os = "macos")]
     #[error("error creating macos capture backend: `{0}`")]
     MacOS(#[from] MacosCaptureCreationError),
@@ -47,9 +61,26 @@ pub enum CaptureCreationError {
 
 impl CaptureCreationError {
     /// request was intentionally denied by the user
+    #[cfg(libei)]
+    pub(crate) fn cancelled_by_user(&self) -> bool {
+        matches!(
+            self,
+            CaptureCreationError::Libei(LibeiCaptureCreationError::Ashpd(ashpd::Error::Response(
+                ResponseError::Cancelled
+            )))
+        )
+    }
+    #[cfg(not(libei))]
     pub(crate) fn cancelled_by_user(&self) -> bool {
         false
     }
+}
+
+#[cfg(libei)]
+#[derive(Debug, Error)]
+pub enum LibeiCaptureCreationError {
+    #[error("xdg-desktop-portal: `{0}`")]
+    Ashpd(#[from] ashpd::Error),
 }
 
 #[cfg(target_os = "macos")]

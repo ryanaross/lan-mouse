@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
 
+/// How long the capture task waits before retrying after the capture backend
+/// exits or fails to start (e.g. macOS TCC permission not yet granted).
+const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
     request_tx: Sender<CaptureRequest>,
@@ -206,6 +210,14 @@ impl CaptureTask {
             }
             loop {
                 tokio::select! {
+                    // Self-heal: retry capture after a short delay instead of
+                    // blocking until an explicit `Reenable`. This lets the
+                    // headless macOS daemon pick up Accessibility / Input
+                    // Monitoring permission that is granted *after* startup
+                    // (rebuilding the binary invalidates the TCC grant, so the
+                    // first launch always lacks it), and recovers from a tap
+                    // torn down by the OS — mirroring the emulation self-heal.
+                    _ = tokio::time::sleep(CAPTURE_RETRY_INTERVAL) => break,
                     r = self.request_rx.recv() => match r.expect("channel closed") {
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),

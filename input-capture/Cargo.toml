@@ -29,9 +29,15 @@ once_cell = "1.19.0"
 async-trait = "0.1.81"
 tokio-util = "0.7.11"
 
-# This fork only captures on macOS (the Mac is the sender). The Linux
-# receiver never captures, so the Wayland/X11/Windows backends and their
-# heavy deps are gone; a non-macOS build has only the `dummy` backend.
+# libei capture = the desktop's GNOME InputCapture-portal backend (desktop->Mac).
+[target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
+ashpd = { version = "0.13.9", default-features = false, features = [
+    "input_capture",
+    "tokio",
+], optional = true }
+reis = { version = "0.7.0", features = ["tokio"], optional = true }
+
+# macOS capture (Mac->desktop) compiles unconditionally on macOS.
 [target.'cfg(target_os="macos")'.dependencies]
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
 core-foundation = "0.10.0"
@@ -42,3 +48,4 @@ bitflags = "2.6.0"
 
 [features]
 default = []
+libei = ["dep:reis", "dep:ashpd"]

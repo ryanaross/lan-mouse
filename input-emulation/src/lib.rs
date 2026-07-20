@@ -11,6 +11,9 @@ pub use self::error::{EmulationCreationError, EmulationError, InputEmulationErro
 #[cfg(libei)]
 mod libei;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
@@ -23,6 +26,8 @@ pub type EmulationHandle = u64;
 pub enum Backend {
     #[cfg(libei)]
     Libei,
+    #[cfg(target_os = "macos")]
+    MacOs,
     Dummy,
 }
 
@@ -31,6 +36,8 @@ impl Display for Backend {
         match self {
             #[cfg(libei)]
             Backend::Libei => write!(f, "libei"),
+            #[cfg(target_os = "macos")]
+            Backend::MacOs => write!(f, "macos"),
             Backend::Dummy => write!(f, "dummy"),
         }
     }
@@ -47,6 +54,8 @@ impl InputEmulation {
         let emulation: Box<dyn Emulation> = match backend {
             #[cfg(libei)]
             Backend::Libei => Box::new(libei::LibeiEmulation::new().await?),
+            #[cfg(target_os = "macos")]
+            Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
         Ok(Self {
@@ -68,6 +77,8 @@ impl InputEmulation {
         for backend in [
             #[cfg(libei)]
             Backend::Libei,
+            #[cfg(target_os = "macos")]
+            Backend::MacOs,
             Backend::Dummy,
         ] {
             match Self::with_backend(backend).await {
