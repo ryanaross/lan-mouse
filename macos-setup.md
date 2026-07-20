@@ -1,17 +1,18 @@
 # Lan Mouse — headless auto-start setup (macOS) + two-machine overview
 
 Notes for running lan-mouse **completely headless** on a Mac as a replacement
-for Deskflow, sharing mouse/keyboard **bidirectionally** with a Linux desktop
-(GNOME / Wayland).
+for Deskflow, sharing mouse/keyboard **one-way** to a Linux desktop (GNOME /
+Wayland): the Mac captures and sends; you return the cursor to the Mac with the
+release bind (there is no desktop→Mac capture in this fork).
 
-In this example the Mac (`my-mac`, Apple Silicon, macOS 15) sits to the
-**right** of the Linux desktop (`linux-desktop`, GNOME 46 / Wayland) — mirror
-the positions to match your own layout.
+In this example the Linux desktop (`linux-desktop`, GNOME 46 / Wayland) sits to
+the **left** of the Mac (`my-mac`, Apple Silicon, macOS 15) — mirror the
+positions to match your own layout.
 
 ```
   linux-desktop (Linux/GNOME)       |      my-mac (macOS)
-         [ right edge ]  ------------------>  cross into the Mac
-  cross into the desktop  <------------------  [ left edge ]
+        cross into the desktop  <---------  [ left edge of the Mac ]
+        return: press the release bind (no desktop→Mac capture)
 ```
 
 Substitute your own hostnames throughout. Nothing here except the source
@@ -19,20 +20,20 @@ patches (§7) lives in the repo — the rest are machine-level changes recorded
 for reproducibility. The Linux side is documented in
 [`desktop-setup.md`](desktop-setup.md).
 
-## 1. Headless release build (no GTK)
+## 1. Headless release build
 
-The macOS capture/emulation backends are compiled unconditionally for the
-`macos` target and are **not** behind the default (GTK + Linux) features, so a
-`--no-default-features` build yields a working headless daemon and skips
-libadwaita/`cargo-bundle` entirely:
+This fork has no GTK and no default features; the macOS capture backend
+compiles unconditionally for the `macos` target, so a plain release build
+yields a working headless daemon:
 
 ```sh
 rustup default stable            # if Rust isn't installed: https://rustup.rs
-cargo build --release --no-default-features -p lan-mouse
+cargo build --release
 ```
 
-With the `gtk` feature off, the `daemon` subcommand runs as a pure background
-service (no menu-bar icon, no Dock icon).
+The `daemon` subcommand runs as a pure background service (no menu-bar icon, no
+Dock icon). The Mac only captures — it never emulates (its emulation backend is
+`dummy`, unused).
 
 ## 2. Install
 
@@ -48,7 +49,10 @@ cp -f target/release/lan-mouse ~/.local/bin/lan-mouse
 ## 3. Config
 
 `~/.config/lan-mouse/config.toml` — the desktop is a client to the **left**,
-armed on startup (required for headless — there's no GUI to click "activate"):
+armed on startup (required for headless — there's no GUI to click "activate").
+In this one-way setup the Mac only *sends*, so the `[authorized_fingerprints]`
+block below is optional (nothing connects back to the Mac); keep it only if you
+later go bidirectional.
 
 ```toml
 port = 4242
@@ -150,9 +154,9 @@ macOS "natural" scrolling sends the opposite sign to what libei/Linux expects,
 so the wheel felt reversed on the desktop. Emulated `Axis` / `AxisDiscrete120`
 values are negated (`const INVERT_SCROLL`).
 
-> Both (b) and (c) are receiver-side and gated by consts at the top of
-> `libei.rs`, so they only affect what the Linux desktop emulates from remote
-> input — the Mac's own input and the desktop→Mac direction are untouched.
+> Both (b) and (c) are receiver-side, now defined as pure, unit-tested consts
+> in `input-emulation/src/remap.rs`, so they only affect what the Linux desktop
+> emulates from remote input — the Mac's own input is untouched.
 
 ## Cutover from Deskflow
 
@@ -164,10 +168,10 @@ running app so the two don't both grab the shared edge:
 osascript -e 'quit app "Deskflow"'   # or: pkill -x Deskflow; pkill -f deskflow-core
 ```
 
-## Known trade-off (GNOME capture)
+## Fully headless, no reprompts
 
-The **Mac→desktop** direction is fully headless (the RemoteDesktop portal v2
-persists a restore token). The **desktop→Mac** direction uses GNOME's
-**InputCapture portal v1**, which has *no* restore-token / persistence — so the
-desktop shows a one-time "allow remote control" dialog after **each desktop
-reboot** (not per cross). See [`desktop-setup.md`](desktop-setup.md).
+The one-way **Mac→desktop** direction is fully headless: the desktop's
+RemoteDesktop portal v2 persists a restore token, so it stays silent across
+reboots and restarts. Because the desktop no longer captures, the old GNOME
+**InputCapture portal v1** reprompt-per-reboot is gone entirely. See
+[`desktop-setup.md`](desktop-setup.md).

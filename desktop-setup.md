@@ -1,8 +1,9 @@
 # Lan Mouse — headless auto-start setup (Linux desktop)
 
-Notes for running lan-mouse on a Linux desktop (`linux-desktop`) as a
-**bidirectional** peer with a Mac (`my-mac`). See [`macos-setup.md`](macos-setup.md)
-for the Mac side and the overall layout. Substitute your own hostnames.
+Notes for running lan-mouse on a Linux desktop (`linux-desktop`) as the
+**receiver** in a one-way link from a Mac (`my-mac`): the Mac captures, this
+desktop emulates. See [`macos-setup.md`](macos-setup.md) for the Mac side and
+the overall layout. Substitute your own hostnames.
 
 Environment: Ubuntu, GNOME Shell 46, Wayland (mutter). Rust toolchain 1.96.
 In this example the Mac sits to the **right** of the desktop.
@@ -22,14 +23,15 @@ fs.inotify.max_user_watches = 131072
 ```
 Apply: `sudo sysctl --system`
 
-## 2. Headless release build (no GTK, no xtst deps)
+## 2. Headless release build (libei emulation only)
 
 ```sh
-cargo build --release --no-default-features \
-  --features layer_shell_capture,libei_capture,libei_emulation,wlroots_emulation,rdp_emulation
+cargo build --release --features libei_emulation
 ```
-Drops `gtk` (libadwaita) and the `x11_*` features (need libxtst-dev). With no
-`gtk` feature, the `daemon` subcommand runs purely as a background service.
+This fork is headless and one-way: the desktop only *emulates* (via libei / the
+GNOME RemoteDesktop portal), so `libei_emulation` is the only feature it needs.
+GTK, X11/xtst, wlroots and every capture backend are gone. The `daemon`
+subcommand runs purely as a background service.
 
 ## 3. Global install
 
@@ -37,24 +39,24 @@ Drops `gtk` (libadwaita) and the `x11_*` features (need libxtst-dev). With no
 sudo install -m755 target/release/lan-mouse /usr/local/bin/lan-mouse
 ```
 
-## 4. Config (bidirectional)
+## 4. Config (one-way receiver)
 
-`~/.config/lan-mouse/config.toml` — the Mac is a client to the **right**, and
-capture is enabled (no `capture_backend = "dummy"`) so the cursor can cross the
-right edge back to the Mac:
+`~/.config/lan-mouse/config.toml` — the desktop only *receives*: it defines no
+clients (it never captures or connects) and just authorizes the Mac's
+fingerprint so it accepts the Mac's connection. `capture_backend = "dummy"` is
+**required** — this build has no real capture backend on Linux, so without it
+the daemon errors with "no backend available":
 
 ```toml
 port = 4242
 release_bind = [ "KeyLeftCtrl", "KeyLeftShift", "KeyLeftMeta", "KeyLeftAlt" ]
 
-# capture_backend intentionally unset -> auto-select libei (GNOME InputCapture
-# portal) for the desktop -> Mac direction.
+# no real capture backend exists on the Linux build; dummy = "never capture"
+capture_backend = "dummy"
+# emulation auto-selects libei; uncomment to pin it explicitly:
+# emulation_backend = "libei"
 
-[[clients]]
-position = "right"
-hostname = "my-mac.local"          # mDNS name of the Mac
-# ips = [ ... ]                     # optional: add LAN address(es) if mDNS is flaky
-activate_on_startup = true
+# No [[clients]] — the desktop does not initiate anything.
 
 [authorized_fingerprints]
 # the Mac's TLS fingerprint (so it may send input to this desktop)
@@ -88,27 +90,23 @@ systemctl --user enable --now lan-mouse.service
 loginctl enable-linger "$USER"
 ```
 
-## 6. Portal permissions (the important caveat)
+## 6. Portal permissions
 
-lan-mouse uses **two** GNOME portals here, and they behave very differently:
+This one-way build uses a **single** GNOME portal:
 
 | Direction | Portal | Persists? |
 |-----------|--------|-----------|
 | Mac → desktop (emulation) | RemoteDesktop **v2** | ✅ Restore token saved to `~/.cache/lan-mouse/remote-desktop.token`; silent after first grant. |
-| desktop → Mac (capture) | InputCapture **v1** | ❌ No restore-token mechanism at all — GNOME re-prompts on every capture-session creation. |
 
-So after each **desktop reboot** (or `systemctl --user restart lan-mouse`) GNOME
-shows the "allow remote control / capture input" dialog once; approve it and the
-desktop → Mac direction works for that session. There is no way to persist it
-with the InputCapture portal v1 (Deskflow avoids this by doing capture over the
-RemoteDesktop/EIS receiver path instead). Avoid unnecessary service restarts to
-avoid re-prompting.
+Because the desktop no longer captures, the old **InputCapture portal v1**
+reprompt — a GNOME "allow remote control" dialog after every reboot / service
+restart — is **gone**. First run still shows the RemoteDesktop grant once; after
+that the restore token keeps it silent across reboots and restarts.
 
 ## 7. Source patches in this fork
 
-See [`macos-setup.md`](macos-setup.md) §7 for the full description. Two of the
-three affect this desktop's receiver behaviour (both const-gated at the top of
-`input-emulation/src/libei.rs`):
+See [`macos-setup.md`](macos-setup.md) §7 for the full description. All three
+affect this desktop's receiver behaviour:
 
 - **Emulation self-heal** (`src/emulation.rs`): auto-retry emulation after the
   compositor closes an idle libei/EIS stream, instead of staying disabled.
@@ -116,6 +114,10 @@ three affect this desktop's receiver behaviour (both const-gated at the top of
   (Deskflow `ctrl = super` equivalent).
 - **Invert scroll** (`INVERT_SCROLL`): fixes reversed wheel direction from the
   macOS sender.
+
+The last two are compile-time consts in `input-emulation/src/remap.rs` (a pure,
+unit-tested module — see `cargo test -p input-emulation`); flip them there and
+rebuild.
 
 ## 8. Top-bar status icon (optional, Deskflow-style)
 
