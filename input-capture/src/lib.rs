@@ -28,8 +28,11 @@ pub type CaptureHandle = u64;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CaptureEvent {
-    /// capture on this capture handle is now active
-    Begin,
+    /// capture on this capture handle is now active. The `f32` is the
+    /// normalized position (0.0–1.0) along the crossed edge where the cursor
+    /// left (vertical fraction for Left/Right, horizontal for Top/Bottom).
+    /// Backends that can't determine it report 0.5 (mid-edge).
+    Begin(f32),
     /// input event coming from capture handle
     Input(Event),
 }
@@ -37,7 +40,7 @@ pub enum CaptureEvent {
 impl Display for CaptureEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CaptureEvent::Begin => write!(f, "begin capture"),
+            CaptureEvent::Begin(frac) => write!(f, "begin capture @ {frac:.2}"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
         }
     }

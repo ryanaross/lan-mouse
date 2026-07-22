@@ -14,11 +14,21 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::LanMouseConnection;
+use crate::connect::{LanMouseConnection, LanMouseConnectionError};
 
 /// How long the capture task waits before retrying after the capture backend
 /// exits or fails to start (e.g. macOS TCC permission not yet granted).
 const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// After a crossing is refused because the target's emulation is disabled
+/// (e.g. the peer's screensaver/lock tore down its libei/RemoteDesktop stream),
+/// stop attempting to re-cross for this long. Without a backoff both daemons
+/// re-grab at the shared edge every mouse-move and storm `Enter`/`Leave` at each
+/// other — the receiving side gets its capture released hundreds of times a
+/// minute and can never complete its own crossing, wedging the cursor until a
+/// restart. The peer's Pong re-advertises emulation as enabled once it recovers,
+/// so a short, self-renewing cooldown is enough to let crossing resume.
+const CROSS_SUPPRESS_AFTER_DISABLED: Duration = Duration::from_secs(2);
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -86,6 +96,8 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            enter_frac: 0.5,
+            cross_suppressed_until: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -170,6 +182,13 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    /// edge-crossing fraction from the most recent `Begin`, resent with the
+    /// `Enter` while we wait for the peer's Ack.
+    enter_frac: f32,
+    /// while set and in the future, refuse to (re-)cross: the target's
+    /// emulation was recently reported disabled. See
+    /// [`CROSS_SUPPRESS_AFTER_DISABLED`].
+    cross_suppressed_until: Option<Instant>,
 }
 
 impl CaptureTask {
@@ -339,7 +358,23 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
-        if event == CaptureEvent::Begin {
+        // Back off from crossing while the target's emulation is disabled.
+        // Re-grabbing at the edge every mouse-move storms Enter/Leave between
+        // the two daemons and wedges the cursor (see
+        // CROSS_SUPPRESS_AFTER_DISABLED). Stay local until the cooldown expires;
+        // drop any half-started crossing so an incoming Leave finds no active
+        // client and the ping-pong dies.
+        if let Some(deadline) = self.cross_suppressed_until {
+            if Instant::now() < deadline {
+                self.active_client = None;
+                self.state = State::WaitingForAck;
+                return capture.release().await;
+            }
+            self.cross_suppressed_until = None;
+        }
+
+        if let CaptureEvent::Begin(frac) = event {
+            self.enter_frac = frac;
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
                 .expect("channel closed");
@@ -358,7 +393,7 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+        if matches!(event, CaptureEvent::Begin(_)) && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.event_tx
@@ -369,17 +404,25 @@ impl CaptureTask {
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
         let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin(frac) => ProtoEvent::Enter(opposite_pos, frac),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
+                State::WaitingForAck => ProtoEvent::Enter(opposite_pos, self.enter_frac),
                 State::Sending => ProtoEvent::Input(e),
             },
         };
 
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
+            // A refused crossing because the peer's emulation is disabled must
+            // not turn into a re-cross storm: back off before trying again.
+            if matches!(e, LanMouseConnectionError::TargetEmulationDisabled) {
+                self.cross_suppressed_until =
+                    Some(Instant::now() + CROSS_SUPPRESS_AFTER_DISABLED);
+            }
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
+            self.active_client = None;
+            self.state = State::WaitingForAck;
             capture.release().await?;
         }
         Ok(())

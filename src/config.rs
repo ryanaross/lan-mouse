@@ -69,6 +69,12 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    /// this device's screen resolution, used (libei receiver only) to place the
+    /// cursor at the crossing point on entry instead of resuming its last
+    /// position. Both must be set to take effect. On macOS this is queried from
+    /// the display and needs no config.
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -419,6 +425,14 @@ impl Config {
         self.args
             .emulation_backend
             .or(self.config_toml.as_ref().and_then(|c| c.emulation_backend))
+    }
+
+    /// this device's screen resolution (width, height) for enter-point warping,
+    /// or `None` if not fully configured (then the receiver keeps its last
+    /// cursor position on entry).
+    pub fn screen(&self) -> Option<(u32, u32)> {
+        let toml = self.config_toml.as_ref()?;
+        Some((toml.screen_width?, toml.screen_height?))
     }
 
     /// the port to use (initially)

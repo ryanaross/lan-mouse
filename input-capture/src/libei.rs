@@ -424,8 +424,10 @@ async fn do_capture_session(
                     };
                     current_pos.replace(Some(pos));
 
-                    // client entered => send event
-                    event_tx.send((pos, CaptureEvent::Begin)).await.expect("no channel");
+                    // client entered => send event. The InputCapture portal
+                    // doesn't expose the crossing coordinate, so report
+                    // mid-edge (0.5); the receiver enters at the edge midpoint.
+                    event_tx.send((pos, CaptureEvent::Begin(0.5))).await.expect("no channel");
 
                     tokio::select! {
                         _ = notify_release.notified() => { /* capture release */

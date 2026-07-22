@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Top-bar status indicator for the lan-mouse systemd --user service.
+
+Installed at /usr/local/bin/lan-mouse-indicator on the desktop; autostarted via
+~/.config/autostart/lan-mouse-indicator.desktop (see desktop-setup.md §9). This
+copy in the repo is the source of truth — edit here, then reinstall.
+"""
+import gi, os, shutil, subprocess
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator3
+
+UNIT = "lan-mouse.service"
+BIN = "/usr/local/bin/lan-mouse"
+INBOX = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "lan-mouse-inbox")
+
+# last inbox mtime we auto-copied, so we only react to *new* received text
+_last_inbox_mtime = None
+
+def notify(msg):
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-t", "2500", "lan-mouse", msg])
+
+def is_active():
+    return subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", UNIT]
+    ).returncode == 0
+
+def auto_copy_new_inbox():
+    # When the daemon writes newly received text to the inbox, put it straight
+    # onto the local clipboard (via wl-copy — NOT the portal). This makes the
+    # transfer feel automatic while staying portal-safe. Skips the very first
+    # poll so we don't re-copy stale text on startup.
+    global _last_inbox_mtime
+    try:
+        mtime = os.path.getmtime(INBOX)
+    except OSError:
+        return
+    if _last_inbox_mtime is None:
+        _last_inbox_mtime = mtime          # prime; don't copy pre-existing text
+        return
+    if mtime == _last_inbox_mtime:
+        return
+    _last_inbox_mtime = mtime
+    if shutil.which("wl-copy"):
+        subprocess.Popen("wl-copy < {}".format(INBOX), shell=True)
+        try:
+            with open(INBOX) as f:
+                n = len(f.read())
+        except OSError:
+            n = 0
+        notify("received {} chars → clipboard".format(n))
+
+def view_logs():
+    # Stream the journal in a real terminal. A bare Popen(journalctl -f) writes
+    # to nowhere under a Wayland session, so wrap it in whichever terminal
+    # emulator is present.
+    cmd = "journalctl --user -u {u} -f -o cat; exec bash".format(u=UNIT)
+    for term in ("gnome-terminal", "konsole", "xfce4-terminal", "x-terminal-emulator", "xterm"):
+        if shutil.which(term):
+            if term == "gnome-terminal":
+                subprocess.Popen([term, "--", "bash", "-c", cmd])
+            elif term == "konsole":
+                subprocess.Popen([term, "-e", "bash", "-c", cmd])
+            else:
+                subprocess.Popen([term, "-e", "bash -c '{}'".format(cmd)])
+            return
+    subprocess.Popen(["notify-send", "lan-mouse", "no terminal emulator found for logs"])
+
+def send_clipboard():
+    # Portal-free text transfer: read the Wayland clipboard (wl-paste, NOT the
+    # portal) and pipe it to the daemon, which forwards it to the peer.
+    if not shutil.which("wl-paste"):
+        notify("install wl-clipboard for text transfer")
+        return
+    text = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+    if not text:
+        notify("clipboard is empty — nothing to send")
+        return
+    subprocess.run("{} cli send-text".format(BIN), shell=True, input=text, text=True)
+    notify("sent {} chars → peer".format(len(text)))
+
+def paste_received():
+    # Manual fallback: put the last received text (inbox file) onto the local
+    # clipboard via wl-copy (portal-free). Normally auto-copied on arrival.
+    if not shutil.which("wl-copy"):
+        notify("install wl-clipboard for text transfer")
+        return
+    if os.path.exists(INBOX):
+        subprocess.Popen("wl-copy < {}".format(INBOX), shell=True)
+        notify("received text → clipboard")
+    else:
+        notify("no received text yet")
+
+ind = AppIndicator3.Indicator.new(
+    "lan-mouse", "input-mouse", AppIndicator3.IndicatorCategory.APPLICATION_STATUS
+)
+ind.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+
+menu = Gtk.Menu()
+status = Gtk.MenuItem(label="…")
+status.set_sensitive(False)
+menu.append(status)
+menu.append(Gtk.SeparatorMenuItem())
+
+def add(label, fn):
+    mi = Gtk.MenuItem(label=label)
+    mi.connect("activate", lambda _w: fn())
+    menu.append(mi)
+
+add("Restart", lambda: subprocess.Popen(["systemctl", "--user", "restart", UNIT]))
+add("Stop", lambda: subprocess.Popen(["systemctl", "--user", "stop", UNIT]))
+add("View logs", view_logs)
+menu.append(Gtk.SeparatorMenuItem())
+add("Send clipboard → peer", send_clipboard)
+add("Paste received text", paste_received)
+menu.append(Gtk.SeparatorMenuItem())
+add("Quit indicator", Gtk.main_quit)
+menu.show_all()
+ind.set_menu(menu)
+
+def update():
+    ok = is_active()
+    ind.set_icon_full(
+        "input-mouse" if ok else "dialog-error",
+        "lan-mouse running" if ok else "lan-mouse stopped",
+    )
+    status.set_label("lan-mouse: {}".format("running" if ok else "stopped"))
+    auto_copy_new_inbox()
+    return True
+
+update()
+GLib.timeout_add_seconds(3, update)
+Gtk.main()

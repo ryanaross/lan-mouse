@@ -51,6 +51,8 @@ pub(crate) struct LibeiEmulation {
     libei_error: Arc<AtomicBool>,
     _remote_desktop: RemoteDesktop,
     session: Session<RemoteDesktop>,
+    /// this device's screen resolution (width, height), for enter-point warping
+    screen: Option<(u32, u32)>,
 }
 
 /// Get the path to the RemoteDesktop token file
@@ -121,7 +123,9 @@ async fn get_ei_fd() -> Result<(RemoteDesktop, Session<RemoteDesktop>, OwnedFd),
 }
 
 impl LibeiEmulation {
-    pub(crate) async fn new() -> Result<Self, LibeiEmulationCreationError> {
+    pub(crate) async fn new(
+        screen: Option<(u32, u32)>,
+    ) -> Result<Self, LibeiEmulationCreationError> {
         let (_remote_desktop, session, eifd) = get_ei_fd().await?;
         let stream = UnixStream::from(eifd);
         stream.set_nonblocking(true)?;
@@ -151,6 +155,7 @@ impl LibeiEmulation {
             libei_error,
             _remote_desktop,
             session,
+            screen,
         })
     }
 }
@@ -265,6 +270,36 @@ impl Emulation for LibeiEmulation {
     async fn terminate(&mut self) {
         let _ = self.session.close().await;
         self.ei_task.abort();
+    }
+
+    async fn enter(&mut self, _handle: EmulationHandle, x_frac: f32, y_frac: f32) {
+        // libei/RemoteDesktop only gives us a *relative* pointer, so warp via
+        // the corner-pin trick: shove the cursor hard into the top-left corner
+        // (mutter clamps it to 0,0), then move it by the target offset. Needs
+        // the receiver's resolution from config; without it we can't compute
+        // the offset, so we leave the cursor where it is.
+        let Some((w, h)) = self.screen else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        {
+            let pointer_device = self.devices.pointer.read().unwrap();
+            if let Some((d, p)) = pointer_device.as_ref() {
+                const BIG: f32 = 1_000_000.0;
+                // pin to (0,0)
+                p.motion_relative(-BIG, -BIG);
+                d.frame(self.conn.serial(), now);
+                // then move to the crossing point
+                let x = (x_frac.clamp(0.0, 1.0) * w as f32).min(w as f32 - 1.0);
+                let y = (y_frac.clamp(0.0, 1.0) * h as f32).min(h as f32 - 1.0);
+                p.motion_relative(x, y);
+                d.frame(self.conn.serial(), now);
+            }
+        }
+        let _ = self.context.flush();
     }
 }
 

@@ -66,10 +66,23 @@ rcgen = "0.13.1"
 sha2 = "0.10.8"
 notify = "8.2.0"
 
-# This fork is headless (no GTK) and one-directional (Mac captures -> Linux
-# emulates). The Mac build uses the default (empty) feature set; the Linux
-# receiver adds `libei_emulation`.
+# Text-only clipboard sync (see `src/clipboard.rs`). macOS reads/writes the
+# pasteboard directly via arboard; the Linux receiver uses ashpd's Clipboard
+# portal on a dedicated RemoteDesktop session (pulled in by `libei_emulation`).
+[target.'cfg(target_os="macos")'.dependencies]
+arboard = { version = "3.4", default-features = false }
+
+[target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
+ashpd = { version = "0.13.9", default-features = false, features = [
+    "clipboard",
+    "remote_desktop",
+    "tokio",
+], optional = true }
+
+# This fork is headless (no GTK). The Mac build uses the default (empty)
+# feature set (macOS capture + emulation); the Linux receiver adds
+# `libei_capture` / `libei_emulation`.
 [features]
 default = []
 libei_capture = ["input-event/libei", "input-capture/libei"]
-libei_emulation = ["input-event/libei", "input-emulation/libei"]
+libei_emulation = ["input-event/libei", "input-emulation/libei", "dep:ashpd"]

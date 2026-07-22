@@ -16,6 +16,8 @@ pub enum CliError {
     ServiceNotRunning(#[from] ConnectionError),
     #[error("error communicating with service: {0}")]
     Ipc(#[from] IpcError),
+    #[error("error reading stdin: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +75,9 @@ enum CliSubcommand {
     RemoveAuthorizedKey { sha256_fingerprint: String },
     /// save configuration to file
     SaveConfig,
+    /// push text read from stdin to all active peers (portal-free text
+    /// transfer). The peer writes it to its inbox file.
+    SendText,
 }
 
 pub async fn run(args: CliArgs) -> Result<(), CliError> {
@@ -165,6 +170,12 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 .await?
         }
         CliSubcommand::SaveConfig => tx.request(FrontendRequest::SaveConfiguration).await?,
+        CliSubcommand::SendText => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            tx.request(FrontendRequest::SendText(text)).await?
+        }
     }
     Ok(())
 }

@@ -22,6 +22,32 @@ mod remap;
 
 pub type EmulationHandle = u64;
 
+/// The ordered list of backends to try when the config does not pin one
+/// (`emulation_backend` unset → auto).
+///
+/// `Dummy` is deliberately excluded whenever a real backend is compiled in. It
+/// accepts every event, does nothing, and reports "enabled" — so a *transient*
+/// real-backend failure (e.g. GNOME tears down the libei/RemoteDesktop stream
+/// when the screensaver/lock kicks in, then rejects re-creation while the
+/// session is locked) would silently degrade to a no-op receiver. The sender's
+/// health check (Pong `emulation_active`) then reads "enabled" and keeps
+/// streaming the cursor + keystrokes into a black hole, staying stuck on
+/// `dummy` until a manual restart. Excluding it makes auto-select report
+/// emulation as *disabled* instead, so the sender releases capture and the
+/// retry loop re-tries the real backend until the session is usable again.
+/// `Dummy` is only auto-selected when it is the sole backend available
+/// (headless / test builds with no real emulation compiled in).
+fn auto_backends() -> Vec<Backend> {
+    vec![
+        #[cfg(libei)]
+        Backend::Libei,
+        #[cfg(target_os = "macos")]
+        Backend::MacOs,
+        #[cfg(all(not(libei), not(target_os = "macos")))]
+        Backend::Dummy,
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
     #[cfg(libei)]
@@ -50,14 +76,18 @@ pub struct InputEmulation {
 }
 
 impl InputEmulation {
-    async fn with_backend(backend: Backend) -> Result<InputEmulation, EmulationCreationError> {
+    async fn with_backend(
+        backend: Backend,
+        screen: Option<(u32, u32)>,
+    ) -> Result<InputEmulation, EmulationCreationError> {
         let emulation: Box<dyn Emulation> = match backend {
             #[cfg(libei)]
-            Backend::Libei => Box::new(libei::LibeiEmulation::new().await?),
+            Backend::Libei => Box::new(libei::LibeiEmulation::new(screen).await?),
             #[cfg(target_os = "macos")]
             Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
+        let _ = screen;
         Ok(Self {
             emulation,
             handles: HashSet::new(),
@@ -65,23 +95,23 @@ impl InputEmulation {
         })
     }
 
-    pub async fn new(backend: Option<Backend>) -> Result<InputEmulation, EmulationCreationError> {
+    /// `screen` is this receiver's screen resolution (width, height), used by
+    /// the libei backend to place the cursor at the crossing point on enter
+    /// (see [`InputEmulation::enter`]). `None` disables that warp.
+    pub async fn new(
+        backend: Option<Backend>,
+        screen: Option<(u32, u32)>,
+    ) -> Result<InputEmulation, EmulationCreationError> {
         if let Some(backend) = backend {
-            let b = Self::with_backend(backend).await;
+            let b = Self::with_backend(backend, screen).await;
             if b.is_ok() {
                 log::info!("using emulation backend: {backend}");
             }
             return b;
         }
 
-        for backend in [
-            #[cfg(libei)]
-            Backend::Libei,
-            #[cfg(target_os = "macos")]
-            Backend::MacOs,
-            Backend::Dummy,
-        ] {
-            match Self::with_backend(backend).await {
+        for backend in auto_backends() {
+            match Self::with_backend(backend, screen).await {
                 Ok(b) => {
                     log::info!("using emulation backend: {backend}");
                     return Ok(b);
@@ -109,6 +139,13 @@ impl InputEmulation {
             }
             _ => self.emulation.consume(event, handle).await,
         }
+    }
+
+    /// Place the cursor at the crossing point on entry. `x_frac`/`y_frac` are
+    /// normalized screen coordinates (0.0–1.0). Backends that can't position
+    /// absolutely (or lack a screen size) treat this as a no-op.
+    pub async fn enter(&mut self, handle: EmulationHandle, x_frac: f32, y_frac: f32) {
+        self.emulation.enter(handle, x_frac, y_frac).await
     }
 
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
@@ -195,6 +232,9 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+    /// Position the cursor at the crossing point on entry. Default no-op for
+    /// backends that can't position absolutely.
+    async fn enter(&mut self, _handle: EmulationHandle, _x_frac: f32, _y_frac: f32) {}
 }
 
 #[cfg(test)]
@@ -207,7 +247,7 @@ mod tests {
     /// `Dummy` backend so no real hardware/permissions are involved.
     #[tokio::test]
     async fn dummy_backend_tracks_and_releases_stuck_keys() {
-        let mut emu = InputEmulation::new(Some(Backend::Dummy))
+        let mut emu = InputEmulation::new(Some(Backend::Dummy), None)
             .await
             .expect("dummy backend");
         let handle: EmulationHandle = 1;
@@ -241,11 +281,36 @@ mod tests {
         );
     }
 
+    /// Auto-select (config `emulation_backend` unset) must NEVER silently fall
+    /// back to the no-op `Dummy` backend when a real backend is compiled in.
+    /// Regression test for the screensaver black-hole: GNOME tore down libei on
+    /// lock, auto-recreate fell back to `dummy`, and the Mac streamed input into
+    /// a receiver that ate it while reporting "enabled". See [`auto_backends`].
+    #[test]
+    fn auto_select_never_falls_back_to_dummy_with_a_real_backend() {
+        let backends = auto_backends();
+        let has_real_backend = cfg!(libei) || cfg!(target_os = "macos");
+        if has_real_backend {
+            assert!(
+                !backends.contains(&Backend::Dummy),
+                "auto-select must not include the no-op Dummy backend when a \
+                 real backend is available; got {backends:?}"
+            );
+            assert!(
+                !backends.is_empty(),
+                "a real backend is compiled in but auto-select list is empty"
+            );
+        } else {
+            // headless / test build: Dummy is the only thing we can offer
+            assert_eq!(backends, vec![Backend::Dummy]);
+        }
+    }
+
     /// `terminate` must release keys on all handles (destroying them), so a
     /// stuck modifier can't outlive the emulation.
     #[tokio::test]
     async fn terminate_releases_all_handles() {
-        let mut emu = InputEmulation::new(Some(Backend::Dummy))
+        let mut emu = InputEmulation::new(Some(Backend::Dummy), None)
             .await
             .expect("dummy backend");
         let handle: EmulationHandle = 7;

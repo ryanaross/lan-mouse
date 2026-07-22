@@ -7,10 +7,20 @@ use std::{
 };
 use thiserror::Error;
 
-/// defines the maximum size an encoded event can take up
+/// defines the maximum size an encoded *input* event can take up
 /// this is currently the pointer motion event
 /// type: u8, time: u32, dx: f64, dy: f64
 pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
+
+/// maximum number of UTF-8 bytes carried by a [`ProtoEvent::ClipboardText`].
+/// Longer text is truncated (on a char boundary) before sending — clipboard
+/// sync is text-only and best-effort (see the decode / encode paths).
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024;
+
+/// maximum size of any encoded message on the wire. The clipboard event
+/// (tag + u32 length + payload) dominates; the receive buffers are sized to
+/// this so a single datagram always holds one complete message.
+pub const MAX_MESSAGE_SIZE: usize = 1 + size_of::<u32>() + MAX_CLIPBOARD_BYTES;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -21,6 +31,15 @@ pub enum ProtocolError {
     /// position type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
+    /// datagram ended before all expected fields were read
+    #[error("unexpected end of message")]
+    UnexpectedEof,
+    /// a length-prefixed field claimed more bytes than are allowed / present
+    #[error("invalid payload length: `{0}`")]
+    InvalidLength(usize),
+    /// clipboard payload was not valid UTF-8
+    #[error("clipboard text is not valid utf-8")]
+    InvalidUtf8,
 }
 
 /// Position of a client
@@ -46,11 +65,15 @@ impl Display for Position {
 }
 
 /// main lan-mouse protocol event type
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum ProtoEvent {
-    /// notify a client that the cursor entered its region at the given position
+    /// notify a client that the cursor entered its region at the given edge.
+    /// The `f32` is the normalized position (0.0–1.0) along that edge where the
+    /// cursor crossed (vertical fraction for Left/Right, horizontal for
+    /// Top/Bottom), so the receiver can place the cursor at the crossing point
+    /// instead of resuming its last position.
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Enter(Position),
+    Enter(Position, f32),
     /// notify a client that the cursor left its region
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
     Leave(u32),
@@ -72,12 +95,16 @@ pub enum ProtoEvent {
     /// recognize the event type silently skip it per the
     /// forward-compat handling in the receive loop.
     Hello { commit: [u8; 8] },
+    /// Plain-text clipboard contents pushed to the peer when the cursor
+    /// crosses the shared edge. Best-effort and text-only: truncated to
+    /// [`MAX_CLIPBOARD_BYTES`] on send, last-write-wins on the receiver.
+    ClipboardText(String),
 }
 
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter(s) => write!(f, "Enter({s})"),
+            ProtoEvent::Enter(s, frac) => write!(f, "Enter({s} @ {frac:.2})"),
             ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
@@ -93,6 +120,8 @@ impl Display for ProtoEvent {
                 let s = std::str::from_utf8(commit).unwrap_or("????????");
                 write!(f, "Hello({s})")
             }
+            // never log the contents — clipboard text may be sensitive
+            ProtoEvent::ClipboardText(s) => write!(f, "clipboard({} bytes)", s.len()),
         }
     }
 }
@@ -112,6 +141,7 @@ pub enum EventType {
     Leave,
     Ack,
     Hello,
+    ClipboardText,
 }
 
 impl ProtoEvent {
@@ -131,19 +161,23 @@ impl ProtoEvent {
             },
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
-            ProtoEvent::Enter(_) => EventType::Enter,
+            ProtoEvent::Enter(..) => EventType::Enter,
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
+            ProtoEvent::ClipboardText(_) => EventType::ClipboardText,
         }
     }
 }
 
-impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
-    type Error = ProtocolError;
-
-    fn try_from(buf: [u8; MAX_EVENT_SIZE]) -> Result<Self, Self::Error> {
-        let mut buf = &buf[..];
+impl ProtoEvent {
+    /// Decode a single message from the bytes of one received datagram.
+    /// `buf` must be exactly the received datagram (its length matters —
+    /// the clipboard payload is length-prefixed). A malformed or truncated
+    /// datagram returns `Err`, which the receive loops treat as "skip",
+    /// keeping the protocol forward-compatible and robust to short packets.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
+        let mut buf = buf;
         let event_type = decode_u8(&mut buf)?;
         match EventType::try_from(event_type)? {
             EventType::PointerMotion => {
@@ -186,7 +220,11 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             ))),
             EventType::Ping => Ok(Self::Ping),
             EventType::Pong => Ok(Self::Pong(decode_u8(&mut buf)? != 0)),
-            EventType::Enter => Ok(Self::Enter(decode_u8(&mut buf)?.try_into()?)),
+            EventType::Enter => {
+                let pos = decode_u8(&mut buf)?.try_into()?;
+                let frac = decode_f32(&mut buf)?;
+                Ok(Self::Enter(pos, frac))
+            }
             EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
             EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
             EventType::Hello => {
@@ -196,85 +234,114 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+            EventType::ClipboardText => {
+                let len = decode_u32(&mut buf)? as usize;
+                if len > MAX_CLIPBOARD_BYTES || len > buf.len() {
+                    return Err(ProtocolError::InvalidLength(len));
+                }
+                let text = std::str::from_utf8(&buf[..len])
+                    .map_err(|_| ProtocolError::InvalidUtf8)?
+                    .to_owned();
+                Ok(Self::ClipboardText(text))
+            }
         }
     }
 }
 
-impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
-    fn from(event: ProtoEvent) -> Self {
-        let mut buf = [0u8; MAX_EVENT_SIZE];
-        let mut len = 0usize;
-        {
-            let mut buf = &mut buf[..];
-            let buf = &mut buf;
-            let len = &mut len;
-            encode_u8(buf, len, event.event_type() as u8);
-            match event {
-                ProtoEvent::Input(event) => match event {
-                    InputEvent::Pointer(p) => match p {
-                        PointerEvent::Motion { time, dx, dy } => {
-                            encode_u32(buf, len, time);
-                            encode_f64(buf, len, dx);
-                            encode_f64(buf, len, dy);
-                        }
-                        PointerEvent::Button {
-                            time,
-                            button,
-                            state,
-                        } => {
-                            encode_u32(buf, len, time);
-                            encode_u32(buf, len, button);
-                            encode_u32(buf, len, state);
-                        }
-                        PointerEvent::Axis { time, axis, value } => {
-                            encode_u32(buf, len, time);
-                            encode_u8(buf, len, axis);
-                            encode_f64(buf, len, value);
-                        }
-                        PointerEvent::AxisDiscrete120 { axis, value } => {
-                            encode_u8(buf, len, axis);
-                            encode_i32(buf, len, value);
-                        }
-                    },
-                    InputEvent::Keyboard(k) => match k {
-                        KeyboardEvent::Key { time, key, state } => {
-                            encode_u32(buf, len, time);
-                            encode_u32(buf, len, key);
-                            encode_u8(buf, len, state);
-                        }
-                        KeyboardEvent::Modifiers {
-                            depressed,
-                            latched,
-                            locked,
-                            group,
-                        } => {
-                            encode_u32(buf, len, depressed);
-                            encode_u32(buf, len, latched);
-                            encode_u32(buf, len, locked);
-                            encode_u32(buf, len, group);
-                        }
-                    },
-                },
-                ProtoEvent::Ping => {}
-                ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
-                ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
-                ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
-                ProtoEvent::Hello { commit } => {
-                    for b in commit.iter() {
-                        encode_u8(buf, len, *b);
+impl ProtoEvent {
+    /// Encode the event to a fresh buffer ready to send as one datagram.
+    /// Fixed-size variants stay tiny (≤ [`MAX_EVENT_SIZE`]); only
+    /// [`ProtoEvent::ClipboardText`] grows, and it is truncated to
+    /// [`MAX_CLIPBOARD_BYTES`] on a UTF-8 char boundary.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(MAX_EVENT_SIZE);
+        buf.push(self.event_type() as u8);
+        match self {
+            ProtoEvent::Input(event) => match event {
+                InputEvent::Pointer(p) => match p {
+                    PointerEvent::Motion { time, dx, dy } => {
+                        buf.extend_from_slice(&time.to_be_bytes());
+                        buf.extend_from_slice(&dx.to_be_bytes());
+                        buf.extend_from_slice(&dy.to_be_bytes());
                     }
-                }
+                    PointerEvent::Button {
+                        time,
+                        button,
+                        state,
+                    } => {
+                        buf.extend_from_slice(&time.to_be_bytes());
+                        buf.extend_from_slice(&button.to_be_bytes());
+                        buf.extend_from_slice(&state.to_be_bytes());
+                    }
+                    PointerEvent::Axis { time, axis, value } => {
+                        buf.extend_from_slice(&time.to_be_bytes());
+                        buf.push(*axis);
+                        buf.extend_from_slice(&value.to_be_bytes());
+                    }
+                    PointerEvent::AxisDiscrete120 { axis, value } => {
+                        buf.push(*axis);
+                        buf.extend_from_slice(&value.to_be_bytes());
+                    }
+                },
+                InputEvent::Keyboard(k) => match k {
+                    KeyboardEvent::Key { time, key, state } => {
+                        buf.extend_from_slice(&time.to_be_bytes());
+                        buf.extend_from_slice(&key.to_be_bytes());
+                        buf.push(*state);
+                    }
+                    KeyboardEvent::Modifiers {
+                        depressed,
+                        latched,
+                        locked,
+                        group,
+                    } => {
+                        buf.extend_from_slice(&depressed.to_be_bytes());
+                        buf.extend_from_slice(&latched.to_be_bytes());
+                        buf.extend_from_slice(&locked.to_be_bytes());
+                        buf.extend_from_slice(&group.to_be_bytes());
+                    }
+                },
+            },
+            ProtoEvent::Ping => {}
+            ProtoEvent::Pong(alive) => buf.push(*alive as u8),
+            ProtoEvent::Enter(pos, frac) => {
+                buf.push(*pos as u8);
+                buf.extend_from_slice(&frac.to_be_bytes());
+            }
+            ProtoEvent::Leave(serial) => buf.extend_from_slice(&serial.to_be_bytes()),
+            ProtoEvent::Ack(serial) => buf.extend_from_slice(&serial.to_be_bytes()),
+            ProtoEvent::Hello { commit } => buf.extend_from_slice(commit),
+            ProtoEvent::ClipboardText(text) => {
+                let max = text.len().min(MAX_CLIPBOARD_BYTES);
+                let len = floor_char_boundary(text, max);
+                buf.extend_from_slice(&(len as u32).to_be_bytes());
+                buf.extend_from_slice(&text.as_bytes()[..len]);
             }
         }
-        (buf, len)
+        buf
     }
+}
+
+/// Largest index `<= max` that lands on a UTF-8 char boundary of `s`.
+/// (`str::floor_char_boundary` is still unstable.)
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 macro_rules! decode_impl {
     ($t:ty) => {
         paste! {
             fn [<decode_ $t>](data: &mut &[u8]) -> Result<$t, ProtocolError> {
+                if data.len() < size_of::<$t>() {
+                    return Err(ProtocolError::UnexpectedEof);
+                }
                 let (int_bytes, rest) = data.split_at(size_of::<$t>());
                 *data = rest;
                 Ok($t::from_be_bytes(int_bytes.try_into().unwrap()))
@@ -286,41 +353,24 @@ macro_rules! decode_impl {
 decode_impl!(u8);
 decode_impl!(u32);
 decode_impl!(i32);
+decode_impl!(f32);
 decode_impl!(f64);
-
-macro_rules! encode_impl {
-    ($t:ty) => {
-        paste! {
-            fn [<encode_ $t>](buf: &mut &mut [u8], amt: &mut usize, n: $t) {
-                let src = n.to_be_bytes();
-                let data = std::mem::take(buf);
-                let (int_bytes, rest) = data.split_at_mut(size_of::<$t>());
-                int_bytes.copy_from_slice(&src);
-                *amt += size_of::<$t>();
-                *buf = rest
-            }
-        }
-    };
-}
-
-encode_impl!(u8);
-encode_impl!(u32);
-encode_impl!(i32);
-encode_impl!(f64);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use input_event::{Event, KeyboardEvent, PointerEvent};
 
-    /// Encode then decode, asserting the encoding fits the fixed wire buffer.
-    fn roundtrip(ev: ProtoEvent) -> ProtoEvent {
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ev.into();
+    /// Encode then decode, asserting a fixed-size event stays within the
+    /// small input-event ceiling.
+    fn roundtrip(ev: &ProtoEvent) -> ProtoEvent {
+        let buf = ev.encode();
         assert!(
-            len <= MAX_EVENT_SIZE,
-            "encoded `{ev}` is {len} bytes, over MAX_EVENT_SIZE {MAX_EVENT_SIZE}"
+            buf.len() <= MAX_EVENT_SIZE,
+            "encoded `{ev}` is {} bytes, over MAX_EVENT_SIZE {MAX_EVENT_SIZE}",
+            buf.len()
         );
-        ProtoEvent::try_from(buf).expect("decodable")
+        ProtoEvent::decode(&buf).expect("decodable")
     }
 
     #[test]
@@ -328,8 +378,8 @@ mod tests {
         // ProtoEvent isn't PartialEq, so compare via Display (lossless for
         // these variants); the numeric-critical ones get explicit checks below.
         let cases = [
-            ProtoEvent::Enter(Position::Left),
-            ProtoEvent::Enter(Position::Bottom),
+            ProtoEvent::Enter(Position::Left, 0.5),
+            ProtoEvent::Enter(Position::Bottom, 0.25),
             ProtoEvent::Leave(0xDEAD_BEEF),
             ProtoEvent::Ack(42),
             ProtoEvent::Ping,
@@ -368,7 +418,7 @@ mod tests {
             })),
         ];
         for ev in cases {
-            let decoded = roundtrip(ev);
+            let decoded = roundtrip(&ev);
             assert_eq!(format!("{decoded}"), format!("{ev}"), "mismatch for `{ev}`");
         }
     }
@@ -380,7 +430,7 @@ mod tests {
             dx: 1.0e-9,
             dy: 123456.789,
         }));
-        match roundtrip(ev) {
+        match roundtrip(&ev) {
             ProtoEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) => {
                 assert_eq!(time, 99);
                 assert_eq!(dx, 1.0e-9);
@@ -396,7 +446,7 @@ mod tests {
             axis: 1,
             value: -240,
         }));
-        match roundtrip(ev) {
+        match roundtrip(&ev) {
             ProtoEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value })) => {
                 assert_eq!(axis, 1);
                 assert_eq!(value, -240);
@@ -410,8 +460,57 @@ mod tests {
         // Byte 0 is the EventType discriminant. 0xFF is not a known type, so
         // decode must fail (the recv loops treat that as "skip", which keeps
         // the protocol forward-compatible) rather than silently mis-parse.
-        let mut buf = [0u8; MAX_EVENT_SIZE];
-        buf[0] = 0xFF;
-        assert!(ProtoEvent::try_from(buf).is_err());
+        let buf = [0xFFu8];
+        assert!(ProtoEvent::decode(&buf).is_err());
+    }
+
+    /// Round-trip a clipboard event, returning the decoded string.
+    fn clipboard_roundtrip(text: &str) -> String {
+        let ev = ProtoEvent::ClipboardText(text.to_owned());
+        let buf = ev.encode();
+        assert!(
+            buf.len() <= MAX_MESSAGE_SIZE,
+            "encoded clipboard is {} bytes, over MAX_MESSAGE_SIZE {MAX_MESSAGE_SIZE}",
+            buf.len()
+        );
+        match ProtoEvent::decode(&buf).expect("decodable") {
+            ProtoEvent::ClipboardText(s) => s,
+            other => panic!("expected clipboard, got `{other}`"),
+        }
+    }
+
+    #[test]
+    fn clipboard_text_roundtrips() {
+        for case in ["", "hello", "a\tb\nc", "🦀 μ ß 日本語 — dash", &"x".repeat(1000)] {
+            assert_eq!(clipboard_roundtrip(case), case, "mismatch for {case:?}");
+        }
+    }
+
+    #[test]
+    fn clipboard_at_cap_survives() {
+        // Exactly MAX_CLIPBOARD_BYTES of ASCII => no truncation.
+        let text = "a".repeat(MAX_CLIPBOARD_BYTES);
+        assert_eq!(clipboard_roundtrip(&text).len(), MAX_CLIPBOARD_BYTES);
+    }
+
+    #[test]
+    fn clipboard_over_cap_truncates_on_char_boundary() {
+        // Multi-byte chars straddling the cap must not produce invalid UTF-8:
+        // "😀" is 4 bytes, so a buffer of them just past the cap forces a
+        // boundary-aware truncation that still decodes cleanly.
+        let text = "😀".repeat(MAX_CLIPBOARD_BYTES); // 4 * cap bytes
+        let decoded = clipboard_roundtrip(&text);
+        assert!(decoded.len() <= MAX_CLIPBOARD_BYTES);
+        assert!(text.starts_with(&decoded), "truncation must be a prefix");
+        // every retained byte is valid UTF-8 (decode would have errored otherwise)
+        assert_eq!(decoded.len() % 4, 0, "must cut on a 4-byte-char boundary");
+    }
+
+    #[test]
+    fn clipboard_bogus_length_is_rejected() {
+        // tag + u32 length claiming 1000 bytes, but no payload present.
+        let mut buf = vec![EventType::ClipboardText as u8];
+        buf.extend_from_slice(&1000u32.to_be_bytes());
+        assert!(ProtoEvent::decode(&buf).is_err());
     }
 }

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use bitflags::bitflags;
 use core_graphics::base::CGFloat;
 use core_graphics::display::{
-    CGDirectDisplayID, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
+    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
@@ -521,6 +521,18 @@ impl Emulation for MacOSEmulation {
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
     async fn terminate(&mut self) {}
+
+    async fn enter(&mut self, _handle: EmulationHandle, x_frac: f32, y_frac: f32) {
+        // place the cursor at the crossing point on the main display
+        let bounds = CGDisplay::main().bounds();
+        let x = bounds.origin.x + x_frac as f64 * bounds.size.width;
+        let y = bounds.origin.y + y_frac as f64 * bounds.size.height;
+        let x = x.clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - 1.0);
+        let y = y.clamp(bounds.origin.y, bounds.origin.y + bounds.size.height - 1.0);
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y)) {
+            log::warn!("enter warp failed: {e:?}");
+        }
+    }
 }
 
 fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {

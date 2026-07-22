@@ -117,9 +117,20 @@ impl InputCaptureState {
         Ok(())
     }
 
-    /// start the input capture by
-    fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+    /// start the input capture. Returns the normalized position (0.0–1.0) along
+    /// the crossed edge where the cursor left, so the receiver can enter at the
+    /// matching point (vertical fraction for Left/Right, horizontal otherwise).
+    fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<f32, CaptureError> {
         let mut location = event.location();
+        // fraction along the crossed edge, computed from the real crossing
+        // point BEFORE we clamp `location` to the edge below.
+        let width = (self.bounds.xmax - self.bounds.xmin).max(1.0);
+        let height = (self.bounds.ymax - self.bounds.ymin).max(1.0);
+        let frac = match position {
+            Position::Left | Position::Right => (location.y - self.bounds.ymin) / height,
+            Position::Top | Position::Bottom => (location.x - self.bounds.xmin) / width,
+        };
+        let frac = (frac as f32).clamp(0.0, 1.0);
         let edge_offset = 1.0;
         // move cursor location to display bounds
         match position {
@@ -129,7 +140,8 @@ impl InputCaptureState {
             Position::Bottom => location.y = self.bounds.ymax - edge_offset,
         };
         self.enter_position = Some(location);
-        self.reset_cursor()
+        self.reset_cursor()?;
+        Ok(frac)
     }
 
     /// resets the cursor to the position, where the capture started
@@ -377,8 +389,11 @@ fn get_events(
                     })));
                 }
             } else {
-                // line based scrolling
-                const LINES_PER_STEP: i32 = 3;
+                // line based scrolling. libei/mutter quantize discrete scroll
+                // in units of 120 = one wheel notch, so each physical detent
+                // must emit a full 120 or sub-notch values round down to zero
+                // and clicks get dropped (1 line per detent = 120 per step).
+                const LINES_PER_STEP: i32 = 1;
                 const V120_STEPS_PER_LINE: i32 = 120 / LINES_PER_STEP;
                 let v = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
                 let h = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
@@ -519,10 +534,11 @@ fn create_event_tap<'a>(
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
                 capture_position = Some(new_pos);
-                state
-                    .start_capture(cg_ev, new_pos)
-                    .unwrap_or_else(|e| log::warn!("{e}"));
-                res_events.push(CaptureEvent::Begin);
+                let frac = state.start_capture(cg_ev, new_pos).unwrap_or_else(|e| {
+                    log::warn!("{e}");
+                    0.5
+                });
+                res_events.push(CaptureEvent::Begin(frac));
                 notify_tx
                     .blocking_send(ProducerEvent::Grab(new_pos))
                     .expect("Failed to send notification");

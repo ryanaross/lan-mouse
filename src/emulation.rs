@@ -1,4 +1,5 @@
 use crate::config::local_commit;
+use crate::text_transfer;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
@@ -77,8 +78,9 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        screen: Option<(u32, u32)>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend);
+        let emulation_proxy = EmulationProxy::new(backend, screen);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -148,11 +150,14 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, Instant::now());
                         match event {
-                            ProtoEvent::Enter(pos) => {
+                            ProtoEvent::Enter(pos, frac) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                                    // place the cursor at the crossing point
+                                    let (x_frac, y_frac) = enter_fractions(pos, frac);
+                                    self.emulation_proxy.warp(addr, x_frac, y_frac);
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                 }
                             }
@@ -177,6 +182,11 @@ impl ListenTask {
                                 self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
+                            // portal-free text transfer: a peer pushed text to
+                            // us (via its tray). Write it to the inbox file the
+                            // local tray reads — never touch the OS clipboard
+                            // here (that portal path crashed input, see §10).
+                            ProtoEvent::ClipboardText(text) => text_transfer::write_inbox(&text),
                             _ => {}
                         }
                     }
@@ -240,16 +250,19 @@ enum ProxyRequest {
     Remove(SocketAddr),
     Terminate,
     Reenable,
+    /// place the cursor at the crossing point on entry (normalized coords)
+    Warp(SocketAddr, f32, f32),
 }
 
 impl EmulationProxy {
-    fn new(backend: Option<input_emulation::Backend>) -> Self {
+    fn new(backend: Option<input_emulation::Backend>, screen: Option<(u32, u32)>) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_active = Rc::new(Cell::new(false));
         let exit_requested = Rc::new(Cell::new(false));
         let emulation_task = EmulationTask {
             backend,
+            screen,
             exit_requested: exit_requested.clone(),
             request_rx,
             event_tx,
@@ -292,6 +305,15 @@ impl EmulationProxy {
             .expect("channel closed");
     }
 
+    fn warp(&self, addr: SocketAddr, x_frac: f32, y_frac: f32) {
+        // only warp while emulation is live (mirrors `consume`)
+        if self.emulation_active.get() {
+            self.request_tx
+                .send(ProxyRequest::Warp(addr, x_frac, y_frac))
+                .expect("channel closed");
+        }
+    }
+
     fn reenable(&self) {
         self.request_tx
             .send(ProxyRequest::Reenable)
@@ -309,6 +331,8 @@ impl EmulationProxy {
 
 struct EmulationTask {
     backend: Option<input_emulation::Backend>,
+    /// this receiver's screen resolution, for enter-point warping (libei)
+    screen: Option<(u32, u32)>,
     exit_requested: Rc<Cell<bool>>,
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
@@ -338,8 +362,23 @@ impl EmulationTask {
                         ProxyRequest::Terminate => return,
                         ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
                         ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                        ProxyRequest::Warp(..) => { /* emulation inactive => ignore */ }
                     },
                 }
+            }
+        }
+    }
+
+    /// look up the emulation handle for a peer, creating it on first use
+    async fn handle_for(&mut self, emulation: &mut InputEmulation, addr: SocketAddr) -> EmulationHandle {
+        match self.handles.get(&addr) {
+            Some(&handle) => handle,
+            None => {
+                let handle = self.next_id;
+                self.next_id += 1;
+                emulation.create(handle).await;
+                self.handles.insert(addr, handle);
+                handle
             }
         }
     }
@@ -347,7 +386,7 @@ impl EmulationTask {
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
         log::info!("creating input emulation ...");
         let mut emulation = tokio::select! {
-            r = InputEmulation::new(self.backend) => r?,
+            r = InputEmulation::new(self.backend, self.screen) => r?,
             // allow termination event while requesting input emulation
             _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
         };
@@ -392,18 +431,13 @@ impl EmulationTask {
             tokio::select! {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     ProxyRequest::Input(event, addr) => {
-                        let handle = match self.handles.get(&addr) {
-                            Some(&handle) => handle,
-                            None => {
-                                let handle = self.next_id;
-                                self.next_id += 1;
-                                emulation.create(handle).await;
-                                self.handles.insert(addr, handle);
-                                handle
-                            }
-                        };
+                        let handle = self.handle_for(emulation, addr).await;
                         emulation.consume(event, handle).await?;
                     },
+                    ProxyRequest::Warp(addr, x_frac, y_frac) => {
+                        let handle = self.handle_for(emulation, addr).await;
+                        emulation.enter(handle, x_frac, y_frac).await;
+                    }
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
@@ -426,6 +460,19 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
+/// Map an edge (the `Enter` position, i.e. which edge of THIS device the cursor
+/// enters from) plus the along-edge fraction to normalized screen coordinates
+/// (0.0–1.0) for the enter-point warp.
+fn enter_fractions(pos: Position, frac: f32) -> (f32, f32) {
+    let frac = frac.clamp(0.0, 1.0);
+    match pos {
+        Position::Left => (0.0, frac),
+        Position::Right => (1.0, frac),
+        Position::Top => (frac, 0.0),
+        Position::Bottom => (frac, 1.0),
+    }
+}
+
 async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
     loop {
         match rx.recv().await.expect("channel closed") {
@@ -433,6 +480,7 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
             ProxyRequest::Input(_, _) => continue,
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
+            ProxyRequest::Warp(..) => continue,
         }
     }
 }

@@ -261,6 +261,10 @@ pub enum FrontendRequest {
     UpdateEnterHook(u64, Option<String>),
     /// save config file
     SaveConfiguration,
+    /// push a blob of plain text to all active peers (portal-free text
+    /// transfer, triggered from the tray). The peer writes it to its inbox
+    /// file — see [`default_inbox_path`].
+    SendText(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -281,6 +285,13 @@ impl From<Status> for bool {
 
 #[cfg(unix)]
 const LAN_MOUSE_SOCKET_NAME: &str = "lan-mouse-socket.sock";
+
+/// Name of the file the daemon writes incoming text-transfer payloads to.
+/// The tray indicators read it and put it on the local clipboard on demand
+/// (portal-free — the daemon never touches the OS clipboard). Lives next to
+/// the IPC socket (runtime dir on Linux, ~/Library/Caches on macOS).
+#[cfg(unix)]
+const LAN_MOUSE_INBOX_NAME: &str = "lan-mouse-inbox";
 
 #[derive(Debug, Error)]
 pub enum SocketPathError {
@@ -304,4 +315,22 @@ pub fn default_socket_path() -> Result<PathBuf, SocketPathError> {
         .join("Library")
         .join("Caches")
         .join(LAN_MOUSE_SOCKET_NAME))
+}
+
+/// Path of the incoming text-transfer inbox file (see [`LAN_MOUSE_INBOX_NAME`]).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn default_inbox_path() -> Result<PathBuf, SocketPathError> {
+    let xdg_runtime_dir =
+        env::var("XDG_RUNTIME_DIR").map_err(SocketPathError::XdgRuntimeDirNotFound)?;
+    Ok(Path::new(xdg_runtime_dir.as_str()).join(LAN_MOUSE_INBOX_NAME))
+}
+
+/// Path of the incoming text-transfer inbox file (see [`LAN_MOUSE_INBOX_NAME`]).
+#[cfg(all(unix, target_os = "macos"))]
+pub fn default_inbox_path() -> Result<PathBuf, SocketPathError> {
+    let home = env::var("HOME").map_err(SocketPathError::HomeDirNotFound)?;
+    Ok(Path::new(home.as_str())
+        .join("Library")
+        .join("Caches")
+        .join(LAN_MOUSE_INBOX_NAME))
 }

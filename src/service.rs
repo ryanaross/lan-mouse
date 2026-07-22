@@ -2,7 +2,7 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
-    connect::LanMouseConnection,
+    connect::{ConnectionSender, LanMouseConnection},
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -42,6 +42,8 @@ pub struct Service {
     capture: Capture,
     /// input emulation
     emulation: Emulation,
+    /// clone-able send half of the peer connection, for on-demand text transfer
+    conn_sender: ConnectionSender,
     /// dns resolver
     resolver: DnsResolver,
     /// frontend listener
@@ -95,12 +97,15 @@ impl Service {
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        // clone the send half before `conn` moves into the capture task, so the
+        // service can push text to peers on demand (tray "send text").
+        let conn_sender = conn.sender();
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(emulation_backend, listener, config.screen());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -110,6 +115,7 @@ impl Service {
             config,
             capture,
             emulation,
+            conn_sender,
             frontend_listener,
             resolver,
             authorized_keys,
@@ -215,6 +221,13 @@ impl Service {
                 self.update_enter_hook(handle, enter_hook)
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::SendText(text) => {
+                // Portal-free text transfer: push to peers off the main loop
+                // (the connect is lazy and may need to spin up), so a slow /
+                // absent peer never stalls the service.
+                let sender = self.conn_sender.clone();
+                tokio::task::spawn_local(async move { sender.send_text_to_all(text).await });
+            }
         }
     }
 

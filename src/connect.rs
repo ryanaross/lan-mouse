@@ -1,7 +1,7 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_MESSAGE_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
@@ -92,41 +92,28 @@ async fn connect_any(
     }
 }
 
-pub(crate) struct LanMouseConnection {
+/// The send/connect half of a [`LanMouseConnection`]. Holds only clone-able
+/// (`Rc`/`Clone`) state, so it can be handed to other tasks (e.g. the service's
+/// on-demand text transfer) without moving the whole connection or its
+/// receiver. All the outbound logic lives here; [`LanMouseConnection`] just
+/// adds the single-consumer receive half on top.
+#[derive(Clone)]
+pub(crate) struct ConnectionSender {
     cert: Certificate,
     client_manager: ClientManager,
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 }
 
-impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
-        let (recv_tx, recv_rx) = channel();
-        Self {
-            cert,
-            client_manager,
-            conns: Default::default(),
-            connecting: Default::default(),
-            recv_rx,
-            recv_tx,
-            ping_response: Default::default(),
-        }
-    }
-
-    pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
-        self.recv_rx.recv().await.expect("channel closed")
-    }
-
+impl ConnectionSender {
     pub(crate) async fn send(
         &self,
         event: ProtoEvent,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        let buf = &buf[..len];
+        let buf = event.encode();
         if let Some(addr) = self.client_manager.active_addr(handle) {
             let conn = {
                 let conns = self.conns.lock().await;
@@ -136,7 +123,7 @@ impl LanMouseConnection {
                 if !self.client_manager.alive(handle) {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
-                match conn.send(buf).await {
+                match conn.send(&buf).await {
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
@@ -164,6 +151,80 @@ impl LanMouseConnection {
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
+    }
+
+    /// Push a blob of plain text to every active client. Used by the tray's
+    /// text-transfer button via the frontend IPC. Because the outbound link is
+    /// lazy (established on the first edge crossing), the first `send` to an
+    /// idle peer returns `NotConnected` while a background connect spins up —
+    /// so retry briefly to let it come up. Runs off the capture loop, so a slow
+    /// connect never stalls input.
+    pub(crate) async fn send_text_to_all(&self, text: String) {
+        for handle in self.client_manager.active_clients() {
+            let mut sent = false;
+            for _ in 0..25 {
+                match self
+                    .send(ProtoEvent::ClipboardText(text.clone()), handle)
+                    .await
+                {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(LanMouseConnectionError::NotConnected)
+                    | Err(LanMouseConnectionError::TargetEmulationDisabled) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(e) => {
+                        log::warn!("send-text to client {handle} failed: {e}");
+                        break;
+                    }
+                }
+            }
+            if sent {
+                log::info!("sent {} bytes of text to client {handle}", text.len());
+            } else {
+                log::warn!("send-text to client {handle} timed out (not connected)");
+            }
+        }
+    }
+}
+
+pub(crate) struct LanMouseConnection {
+    sender: ConnectionSender,
+    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
+}
+
+impl LanMouseConnection {
+    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+        let (recv_tx, recv_rx) = channel();
+        let sender = ConnectionSender {
+            cert,
+            client_manager,
+            conns: Default::default(),
+            connecting: Default::default(),
+            recv_tx,
+            ping_response: Default::default(),
+        };
+        Self { sender, recv_rx }
+    }
+
+    /// A clone-able handle to the send/connect half, safe to move into other
+    /// tasks (the receive half stays here).
+    pub(crate) fn sender(&self) -> ConnectionSender {
+        self.sender.clone()
+    }
+
+    pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
+        self.recv_rx.recv().await.expect("channel closed")
+    }
+
+    pub(crate) async fn send(
+        &self,
+        event: ProtoEvent,
+        handle: ClientHandle,
+    ) -> Result<(), LanMouseConnectionError> {
+        self.sender.send(event, handle).await
     }
 }
 
@@ -203,11 +264,11 @@ async fn connect_to_handle(
         // mirrors a Hello back so the receive loop can populate
         // `peer_commit`. Old peers will silently skip this event
         // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
+        let buf = ProtoEvent::Hello {
             commit: local_commit(),
         }
-        .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
+        .encode();
+        if let Err(e) = conn.send(&buf).await {
             log::debug!("hello send to {addr} failed: {e}");
         }
 
@@ -236,11 +297,11 @@ async fn ping_pong(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
     loop {
-        let (buf, len) = ProtoEvent::Ping.into();
+        let buf = ProtoEvent::Ping.encode();
 
         // send 4 pings, at least one must be answered
         for _ in 0..4 {
-            if let Err(e) = conn.send(&buf[..len]).await {
+            if let Err(e) = conn.send(&buf).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 let _ = conn.close().await;
                 break;
@@ -267,9 +328,9 @@ async fn receive_loop(
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
+    let mut buf = [0u8; MAX_MESSAGE_SIZE];
+    while let Ok(n) = conn.recv(&mut buf).await {
+        match ProtoEvent::decode(&buf[..n]) {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {
@@ -354,18 +415,34 @@ mod tests {
                 dx: 3.0,
                 dy: -4.0,
             }));
-            for ev in [ProtoEvent::Hello { commit: *b"testtest" }, motion] {
-                let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ev.into();
-                conn.send(&buf[..len]).await.expect("send");
+            // a multibyte clipboard payload must survive the widened buffers +
+            // length-prefixed slice decode over the real DTLS stack
+            let clip_text = "hello clipboard 🦀 μ ß";
+            let clipboard = ProtoEvent::ClipboardText(clip_text.to_owned());
+            for ev in [
+                ProtoEvent::Hello { commit: *b"testtest" },
+                clipboard,
+                motion,
+            ] {
+                let buf = ev.encode();
+                conn.send(&buf).await.expect("send");
             }
 
             let mut got_accept = false;
             let mut got_motion = false;
-            for _ in 0..12 {
+            let mut got_clipboard = false;
+            for _ in 0..16 {
                 match tokio::time::timeout(Duration::from_secs(3), listener.next()).await {
                     Ok(Some(ListenEvent::Accept { fingerprint, .. })) => {
                         assert_eq!(fingerprint, client_fp);
                         got_accept = true;
+                    }
+                    Ok(Some(ListenEvent::Msg {
+                        event: ProtoEvent::ClipboardText(s),
+                        ..
+                    })) => {
+                        assert_eq!(s, clip_text);
+                        got_clipboard = true;
                     }
                     Ok(Some(ListenEvent::Msg {
                         event: ProtoEvent::Input(e),
@@ -380,16 +457,22 @@ mod tests {
                             })
                         );
                         got_motion = true;
-                        break;
                     }
                     Ok(Some(_)) => continue, // Accept already handled / Hello msg
                     Ok(None) => break,
                     Err(_) => break, // timed out
                 }
+                if got_motion && got_clipboard {
+                    break;
+                }
             }
             listener.terminate().await;
             assert!(got_accept, "listener should accept the authorized client");
             assert!(got_motion, "the motion event should survive the wire + auth");
+            assert!(
+                got_clipboard,
+                "the clipboard text should survive the wire + auth"
+            );
         })
         .await;
     }
