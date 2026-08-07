@@ -41,11 +41,7 @@ pub fn swap_ctrl_super(key: u32) -> u32 {
 /// discrete-120 (`i32`) axis values.
 #[allow(dead_code)] // unused on the macOS build (no libei backend), used in tests
 pub fn invert_scroll<T: std::ops::Neg<Output = T>>(value: T) -> T {
-    if INVERT_SCROLL {
-        -value
-    } else {
-        value
-    }
+    if INVERT_SCROLL { -value } else { value }
 }
 
 #[cfg(test)]
@@ -74,7 +70,14 @@ mod tests {
         // applying the swap twice returns the original key regardless of the
         // SWAP_CTRL_SUPER setting (identity when disabled; a 4-key swap when
         // enabled — both are their own inverse).
-        for k in [KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTCTRL, KEY_RIGHTMETA, 30, 42] {
+        for k in [
+            KEY_LEFTCTRL,
+            KEY_LEFTMETA,
+            KEY_RIGHTCTRL,
+            KEY_RIGHTMETA,
+            30,
+            42,
+        ] {
             assert_eq!(swap_ctrl_super(swap_ctrl_super(k)), k);
         }
     }

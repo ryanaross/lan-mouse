@@ -1,10 +1,10 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_MESSAGE_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_CHUNK_BYTES, MAX_MESSAGE_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
@@ -43,7 +43,7 @@ pub(crate) enum LanMouseConnectionError {
 
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn connect(
+pub(crate) async fn connect(
     addr: SocketAddr,
     cert: Certificate,
 ) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
@@ -105,6 +105,9 @@ pub(crate) struct ConnectionSender {
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    /// per-transfer id for chunked text sends, so the receiver can group a
+    /// transfer's fragments and not mix two concurrent sends
+    next_text_id: Rc<Cell<u16>>,
 }
 
 impl ConnectionSender {
@@ -160,31 +163,60 @@ impl ConnectionSender {
     /// so retry briefly to let it come up. Runs off the capture loop, so a slow
     /// connect never stalls input.
     pub(crate) async fn send_text_to_all(&self, text: String) {
+        // Split into chunks small enough to never IP-fragment; the receiver
+        // reassembles by transfer id. Empty text still sends one empty chunk so
+        // "clear clipboard" propagates. `total` is a u16 (chunk count fits for
+        // any realistic clipboard).
+        let bytes = text.as_bytes();
+        let chunks: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&[]]
+        } else {
+            bytes.chunks(MAX_CHUNK_BYTES).collect()
+        };
+        let total = chunks.len() as u16;
+        let id = self.next_text_id.get();
+        self.next_text_id.set(id.wrapping_add(1));
+
         for handle in self.client_manager.active_clients() {
-            let mut sent = false;
-            for _ in 0..25 {
-                match self
-                    .send(ProtoEvent::ClipboardText(text.clone()), handle)
-                    .await
-                {
-                    Ok(()) => {
-                        sent = true;
-                        break;
+            let mut sent_bytes = 0usize;
+            let mut ok = true;
+            'chunks: for (index, chunk) in chunks.iter().enumerate() {
+                let event = ProtoEvent::ClipboardChunk {
+                    id,
+                    index: index as u16,
+                    total,
+                    data: chunk.to_vec(),
+                };
+                // the first chunk may need to wait for the lazy connect to come
+                // up; later chunks should go straight through.
+                for attempt in 0..25 {
+                    match self.send(event.clone(), handle).await {
+                        Ok(()) => {
+                            sent_bytes += chunk.len();
+                            continue 'chunks;
+                        }
+                        Err(LanMouseConnectionError::NotConnected)
+                        | Err(LanMouseConnectionError::TargetEmulationDisabled) => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        Err(e) => {
+                            log::warn!("send-text chunk to client {handle} failed: {e}");
+                            ok = false;
+                            break 'chunks;
+                        }
                     }
-                    Err(LanMouseConnectionError::NotConnected)
-                    | Err(LanMouseConnectionError::TargetEmulationDisabled) => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(e) => {
-                        log::warn!("send-text to client {handle} failed: {e}");
-                        break;
+                    if attempt == 24 {
+                        ok = false;
+                        break 'chunks;
                     }
                 }
             }
-            if sent {
-                log::info!("sent {} bytes of text to client {handle}", text.len());
+            if ok {
+                log::info!("sent {sent_bytes} bytes of text ({total} chunks) to client {handle}");
             } else {
-                log::warn!("send-text to client {handle} timed out (not connected)");
+                log::warn!(
+                    "send-text to client {handle} incomplete ({sent_bytes} bytes before failure)"
+                );
             }
         }
     }
@@ -205,6 +237,7 @@ impl LanMouseConnection {
             connecting: Default::default(),
             recv_tx,
             ping_response: Default::default(),
+            next_text_id: Default::default(),
         };
         Self { sender, recv_rx }
     }
@@ -420,7 +453,9 @@ mod tests {
             let clip_text = "hello clipboard 🦀 μ ß";
             let clipboard = ProtoEvent::ClipboardText(clip_text.to_owned());
             for ev in [
-                ProtoEvent::Hello { commit: *b"testtest" },
+                ProtoEvent::Hello {
+                    commit: *b"testtest",
+                },
                 clipboard,
                 motion,
             ] {
@@ -468,7 +503,10 @@ mod tests {
             }
             listener.terminate().await;
             assert!(got_accept, "listener should accept the authorized client");
-            assert!(got_motion, "the motion event should survive the wire + auth");
+            assert!(
+                got_motion,
+                "the motion event should survive the wire + auth"
+            );
             assert!(
                 got_clipboard,
                 "the clipboard text should survive the wire + auth"

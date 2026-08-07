@@ -3,7 +3,8 @@
 // The macOS parity of the Linux Ayatana AppIndicator (see desktop-setup.md §9):
 // a small NSStatusItem agent (LSUIElement, no Dock icon) that shows whether the
 // daemon is running and offers Start / Stop / Restart / View logs, plus the
-// portal-free text-transfer buttons (Send clipboard / Paste received).
+// portal-free "Send clipboard → peer" action (received text is auto-copied on
+// arrival, see autoCopyNewInbox).
 //
 // Build & install: see mac-indicator/README.md.
 
@@ -18,6 +19,21 @@ let inboxPath = "\(home)/Library/Caches/lan-mouse-inbox"
 let plistPath = "\(home)/Library/LaunchAgents/\(label).plist"
 let serviceTarget = "gui/\(uid)/\(label)"
 let domainTarget = "gui/\(uid)"
+let indicatorLog = "\(home)/Library/Logs/lan-mouse-indicator.log"
+
+/// Append a line to the indicator's own log (the daemon log is separate).
+func logLine(_ msg: String) {
+    let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
+    guard let data = line.data(using: .utf8) else { return }
+    if let fh = FileHandle(forWritingAtPath: indicatorLog) {
+        fh.seekToEndOfFile()
+        fh.write(data)
+        try? fh.close()
+    } else {
+        try? line.write(toFile: indicatorLog, atomically: true, encoding: .utf8)
+    }
+}
+
 
 /// Run a command via `/bin/sh -c`, detached; errors are logged to stderr.
 @discardableResult
@@ -88,7 +104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(action("View logs", #selector(viewLogs)))
         menu.addItem(.separator())
         menu.addItem(action("Send clipboard → peer", #selector(sendText)))
-        menu.addItem(action("Paste received text", #selector(pasteReceived)))
         menu.addItem(.separator())
         menu.addItem(action("Quit indicator", #selector(quit)))
         statusItem.menu = menu
@@ -113,9 +128,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if lastInboxMtime == nil { lastInboxMtime = mtime; return }
         if mtime == lastInboxMtime { return }
         lastInboxMtime = mtime
-        sh("pbcopy < '\(inboxPath)'")
-        let n = (try? String(contentsOfFile: inboxPath, encoding: .utf8))?.count ?? 0
-        notify("received \(n) chars → clipboard")
+        // Set the pasteboard IN-PROCESS (not `pbcopy`, which can fail from a
+        // LaunchAgent context — same gotcha as pbpaste on send).
+        guard let text = try? String(contentsOfFile: inboxPath, encoding: .utf8) else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        logLine("recv: \(text.utf8.count) bytes -> clipboard")
+        notify("received \(text.utf8.count) bytes → clipboard")
     }
 
     @objc func update() {
@@ -131,7 +151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             button.title = running ? "🟢" : "🔴"
         }
-        button.contentTintColor = running ? .systemGreen : .systemRed
+        // No contentTintColor: a tint defeats the template image's menu-bar
+        // auto-adapt and forces a fixed (dark) color. Running/stopped is shown
+        // by the filled-vs-outline symbol above, matching the other icons.
     }
 
     @objc func start() {
@@ -157,23 +179,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func sendText() {
-        // read the local clipboard (no portal) and push it to the peer
-        let clip = shOut("pbpaste")
-        if clip.isEmpty {
+        // Read the clipboard IN-PROCESS via NSPasteboard rather than shelling
+        // out to `pbpaste`: a `pbpaste` spawned from a launchd/LaunchAgent
+        // context can return empty (no pasteboard session), which silently
+        // aborted the send. Then pipe the text to the CLI over stdin.
+        guard let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty else {
+            logLine("send: clipboard empty or unreadable")
             notify("clipboard is empty — nothing to send")
             return
         }
-        sh("pbpaste | '\(binPath)' cli send-text")
-        notify("sent \(clip.count) chars → peer")
-    }
+        let bytes = clip.utf8.count
+        logLine("send: clipboard \(bytes) bytes; invoking cli send-text")
 
-    @objc func pasteReceived() {
-        // manual fallback: normally received text is auto-copied on arrival
-        if FileManager.default.fileExists(atPath: inboxPath) {
-            sh("pbcopy < '\(inboxPath)'")
-            notify("received text → clipboard")
-        } else {
-            notify("no received text yet")
+        let p = Process()
+        p.launchPath = "/bin/sh"
+        p.arguments = ["-c", "'\(binPath)' cli send-text"]
+        let stdin = Pipe()
+        let outErr = Pipe()
+        p.standardInput = stdin
+        p.standardOutput = outErr
+        p.standardError = outErr
+        do {
+            try p.run()
+            stdin.fileHandleForWriting.write(clip.data(using: .utf8) ?? Data())
+            stdin.fileHandleForWriting.closeFile()
+            let data = outErr.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let out = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            logLine("send: cli rc=\(p.terminationStatus) out=\(out)")
+            if p.terminationStatus == 0 {
+                notify("sent \(bytes) bytes → peer")
+            } else {
+                notify("send failed (rc \(p.terminationStatus)) — see log")
+            }
+        } catch {
+            logLine("send: failed to launch cli: \(error)")
+            notify("send failed to launch — see log")
         }
     }
 

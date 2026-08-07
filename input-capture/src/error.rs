@@ -8,6 +8,16 @@ pub enum InputCaptureError {
     Capture(#[from] CaptureError),
 }
 
+impl InputCaptureError {
+    /// the user intentionally denied (or dismissed) the permission request
+    pub fn cancelled_by_user(&self) -> bool {
+        match self {
+            InputCaptureError::Create(e) => e.cancelled_by_user(),
+            InputCaptureError::Capture(e) => e.cancelled_by_user(),
+        }
+    }
+}
+
 #[cfg(libei)]
 use ashpd::desktop::ResponseError;
 #[cfg(target_os = "macos")]
@@ -47,6 +57,25 @@ pub enum CaptureError {
     EventTapDisabled,
 }
 
+impl CaptureError {
+    /// request was intentionally denied by the user
+    ///
+    /// GNOME shows the InputCapture permission dialog when the *session* is
+    /// started, so a dismissed dialog surfaces here rather than in
+    /// [`CaptureCreationError`].
+    #[cfg(libei)]
+    pub fn cancelled_by_user(&self) -> bool {
+        matches!(
+            self,
+            CaptureError::Portal(ashpd::Error::Response(ResponseError::Cancelled))
+        )
+    }
+    #[cfg(not(libei))]
+    pub fn cancelled_by_user(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CaptureCreationError {
     #[error("no backend available")]
@@ -62,7 +91,7 @@ pub enum CaptureCreationError {
 impl CaptureCreationError {
     /// request was intentionally denied by the user
     #[cfg(libei)]
-    pub(crate) fn cancelled_by_user(&self) -> bool {
+    pub fn cancelled_by_user(&self) -> bool {
         matches!(
             self,
             CaptureCreationError::Libei(LibeiCaptureCreationError::Ashpd(ashpd::Error::Response(
@@ -71,7 +100,7 @@ impl CaptureCreationError {
         )
     }
     #[cfg(not(libei))]
-    pub(crate) fn cancelled_by_user(&self) -> bool {
+    pub fn cancelled_by_user(&self) -> bool {
         false
     }
 }

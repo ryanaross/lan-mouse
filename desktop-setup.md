@@ -58,6 +58,23 @@ release_bind = [ "KeyLeftCtrl", "KeyLeftShift", "KeyLeftMeta", "KeyLeftAlt" ]
 # resume-last-position behaviour.
 screen_width = 2560
 screen_height = 1440
+# Don't request the InputCapture portal at startup (default: true). GNOME pops
+# an "allow remote control" dialog every time capture starts and it can't be
+# persisted, so on a mostly-receiving desktop leave capture off at boot and turn
+# it on for the session when you actually want to cross back to the Mac:
+#   lan-mouse cli enable-capture
+capture_on_startup = false
+# Exit the daemon after 10 min with nothing driving this desktop (default: never
+# exit). While a peer is connected lan-mouse holds a screensaver inhibitor, and it
+# keeps a libei stream attached the whole time, so the desktop can't blank or lock
+# — see §7. Something has to start it again before the next Mac→desktop crossing;
+# today that's manual (`systemctl --user start lan-mouse`) or the tray. Set to 0 /
+# omit to disable.
+idle_exit_secs = 600
+# ...and after 30 min with no peer *connected* at all — the lid-shut / left-the-LAN
+# case, measured on presence rather than input. Either timeout is enough on its own.
+# Also 0 / omit to disable (as it is on the Mac, which must never shut itself down).
+disconnect_exit_secs = 1800
 
 [[clients]]
 hostname = "my-mac.local"          # mDNS name of the Mac
@@ -113,12 +130,29 @@ The bidirectional build uses these two GNOME portals (the clipboard portal is
 | desktop → Mac (capture)   | InputCapture **v1** | ⚠️ Re-prompts. GNOME shows an "allow remote control" dialog on each session start / service restart. |
 
 > **The InputCapture reprompt is back.** Because the desktop captures again
-> (that's what makes the desktop→Mac direction work), you'll see the GNOME
-> "allow remote control" dialog once per reboot / service restart. Approve it and
-> capture comes up (`using capture backend: input-capture-portal` in the log).
-> This was the trade-off of going bidirectional; the one-way build avoided it by
-> not capturing at all. The RemoteDesktop (emulation) side stays silent across
-> reboots via its restore token.
+> (that's what makes the desktop→Mac direction work), the GNOME "allow remote
+> control" dialog appears every time capture starts — there's no restore token
+> for InputCapture v1. Approve it and capture comes up (`using capture backend:
+> input-capture-portal` in the log). This was the trade-off of going
+> bidirectional; the one-way build avoided it by not capturing at all. The
+> RemoteDesktop (emulation) side stays silent across reboots via its restore
+> token.
+>
+> **You don't need capture to get the pointer back.** Crossing *from* the
+> desktop to the Mac needs capture, but returning the pointer the Mac already
+> sent over does not: the desktop tracks the emulated cursor from the known entry
+> point (`src/cursor_track.rs`) and asks the Mac to take it back once you shove
+> it ~24 px past the edge it came in through. That path is pure emulation, so it
+> works with capture off, denied, or torn down — the cursor can't get stranded
+> here. It needs `screen_width`/`screen_height` set (§4) to know where the edge
+> is; without them the desktop won't guess, and capture is the only way back.
+>
+> Two guards keep that dialog from becoming a prompt storm:
+> - `capture_on_startup = false` (§4) — capture idles at boot and never asks
+>   until you run `lan-mouse cli enable-capture`.
+> - Dismissing the dialog is treated as a decision, not a failure: capture goes
+>   back to idle instead of re-requesting on the 2 s retry timer. Re-requesting
+>   is what previously reopened the dialog every 2 s until gnome-shell wedged.
 
 ## 7. Resilience — self-healing & network drops
 
@@ -131,7 +165,11 @@ points:
   within ~2 s, so the first Mac→desktop cross after a long idle may bounce once
   and then work — instead of staying dead until a restart.
 - **Capture self-heal** (`src/capture.rs`, 2 s retry): if the InputCapture
-  session drops, capture retries on the same loop.
+  session drops, capture retries on the same loop — *except* when the user
+  dismissed the permission dialog, which stops the retries (see §6).
+- **Portal-free return path** (`src/cursor_track.rs`): the desktop can always
+  hand the pointer back to whoever sent it, without a capture session — see §6.
+  Covered by the handoff tests in `src/handoff_test.rs`.
 - **Peer watchdog** (`src/emulation.rs`): if the desktop stops hearing from a
   connected peer for >1 s it releases that peer's held keys (`releasing keys:
   <addr> not responding`), so a mid-stream network drop can't leave a modifier
@@ -140,13 +178,75 @@ points:
   the desktop simply stops receiving, and reconnects on the next crossing. No
   restart needed on either side.
 
+### Screensaver, lock and the idle exit
+
+Running at all costs this desktop its screensaver. While a peer is connected the
+daemon holds an `org.freedesktop.ScreenSaver` inhibitor (`src/idle_inhibit.rs`,
+session bus — deliberately not the Inhibit portal, which has crashed and wedged
+input) because a lock tears down the libei stream and GNOME refuses to recreate
+it while locked: input then streams into a no-op until a restart.
+
+The inhibitor is scoped to peer *presence*, not to the daemon's lifetime
+(`src/service.rs`, `update_inhibitor`): a connected peer can cross at any moment,
+so the display has to stay up for it, but a daemon with nothing attached — the
+Mac's lid shut, or off the LAN — must not keep this desktop awake for nothing. It
+is taken on the peer's DTLS handshake (`EmulationEvent::Connected`, before the
+first crossing) and dropped when the last peer goes, ~1s after a silent one
+vanishes. Deliberately *not* dropped when emulation flaps disabled — that happens
+routinely in the self-heal loop, and releasing on each flap would reopen the gap.
+
+On top of that the daemon shuts itself down when it isn't being used, handing the
+libei session back to GNOME (and taking the "locked ⇒ black hole" failure mode
+with it — the next crossing gets a fresh process). Two independent timeouts, both
+in §4, either one enough on its own (`src/service.rs`, `should_idle_exit`):
+
+- **`idle_exit_secs`** — nothing has *driven* this desktop for that long, meaning
+  no peer mid-session (between `Enter` and `Leave`/watchdog timeout) and no remote
+  input (`EmulationEvent::Activity`, rate limited to one per second in
+  `src/emulation.rs`). Catches the Mac left awake with the cursor parked here.
+- **`disconnect_exit_secs`** — no peer has been *connected* at all for that long.
+  Presence, not input: a connected Mac pings every 500ms whatever its user is
+  doing (`ping_pong` in `src/connect.rs`), so this only fires once it really went
+  away. Tracked by `PeerPresence` in `src/service.rs` — event-driven for inbound
+  connections, polled on the 30s housekeeping tick for outbound ones.
+
+Two deliberate exceptions apply to both: the timeouts are opt-in (absent ⇒ never
+exit, so the Mac side is unaffected), and an **armed input capture keeps the
+daemon up** — you paid for that portal grant with a dialog and it can't be
+persisted (§6), so exiting would silently throw it away.
+
+> **The daemon does not come back on its own yet.** A stopped daemon isn't
+> listening, so pushing the cursor at the shared edge does nothing until
+> something starts it (`systemctl --user start lan-mouse`, or the tray). The
+> intended fix is a `lan-mouse.socket` unit so systemd holds the UDP port and
+> starts the service on the Mac's first packet; that needs the DTLS listener in
+> `src/listen.rs` to adopt an inherited fd instead of binding its own. Until then
+> either leave both timeouts unset or accept the manual start.
+
+> **The lock window moved with the inhibitor.** Between the last peer leaving and
+> the daemon exiting, GNOME is free to lock — and if the Mac reconnects into a
+> locked session, input goes nowhere until this desktop is unlocked, because the
+> libei stream can't be recreated there. Keeping `idle_exit_secs` set bounds that
+> window: in practice the idle timeout fires first and the process is gone before
+> the lock matters.
+
 ## 8. Source patches in this fork
 
-See [`macos-setup.md`](macos-setup.md) §8 for the full description. All three
+See [`macos-setup.md`](macos-setup.md) §8 for the full description. All of them
 affect this desktop's receiver behaviour:
 
 - **Emulation self-heal** (`src/emulation.rs`): auto-retry emulation after the
   compositor closes an idle libei/EIS stream, instead of staying disabled.
+- **Idle exit** (`src/service.rs`, `src/config.rs`): `idle_exit_secs` shuts the
+  daemon down when nothing is driving this desktop, so the screensaver can run —
+  see §7. Fed by two new upward events from `src/emulation.rs`: `Left` (a peer
+  handed the cursor back, emitted on the peer's `Leave` *and* on the two releases
+  we initiate ourselves, since a `Leave` can be lost) and rate-limited
+  `Activity`.
+- **Connection-scoped shutdown and inhibition** (`src/service.rs`,
+  `src/config.rs`): `disconnect_exit_secs` exits the daemon once no peer has been
+  connected for that long, and the screensaver inhibitor is held only while one is
+  — so the grace period before the exit can't keep this desktop awake. See §7.
 - **Ctrl ↔ Super swap** (`SWAP_CTRL_SUPER`): ⌘ from the Mac acts as Ctrl here
   (Deskflow `ctrl = super` equivalent).
 - **Invert scroll** (`INVERT_SCROLL`): fixes reversed wheel direction from the
@@ -176,7 +276,11 @@ peer** / **Paste received text** (text transfer, see §10), **Quit indicator**.
   terminal, so under Wayland its output went nowhere and the button did nothing;
   it now wraps the command in `gnome-terminal` (falling back to konsole / xterm).
 - The text-transfer buttons shell out to **`wl-clipboard`** (`wl-paste` /
-  `wl-copy`), so install it: `sudo apt install wl-clipboard`.
+  `wl-copy`) under Wayland, or **`xclip`**/**`xsel`** under X11 — the
+  indicator picks the tool at runtime from `$XDG_SESSION_TYPE` /
+  `$WAYLAND_DISPLAY`, so it keeps working if the desktop session type
+  changes. Install whichever applies: `sudo apt install wl-clipboard` or
+  `sudo apt install xclip`.
 
 ## 10. Text transfer (portal-free) — replaces the old clipboard sync
 
@@ -194,17 +298,17 @@ recovery is `systemctl --user restart xdg-desktop-portal-gnome`.)
 In its place is an **explicit, portal-free** text transfer driven from the tray
 (§9) — the daemon never talks to the clipboard portal at all:
 
-- **Send clipboard → peer**: the tray reads the Wayland clipboard with
-  `wl-paste` (no portal) and pipes it to `lan-mouse cli send-text`, which
-  forwards the text to the peer over the existing encrypted link.
+- **Send clipboard → peer**: the tray reads the local clipboard (no portal —
+  `wl-paste` under Wayland, `xclip`/`xsel` under X11, auto-detected) and pipes
+  it to `lan-mouse cli send-text`, which forwards the text to the peer over
+  the existing encrypted link.
 - On receipt, the daemon writes the text to
   `$XDG_RUNTIME_DIR/lan-mouse-inbox` — a plain file, never the clipboard. The
   indicator polls that file and **auto-copies new text onto the local clipboard**
-  with `wl-copy` (~3 s), with a notification — so you Send on one machine and
-  paste (Ctrl+V) on the other.
-- **Paste received text**: a manual fallback that re-copies the inbox file onto
-  the clipboard.
+  (`wl-copy` or `xclip`/`xsel`, same auto-detection, ~3 s), with a
+  notification — so you Send on one machine and paste (Ctrl+V) on the other.
 
-The daemon never touches the clipboard (the tray does the `wl-paste`/`wl-copy`),
+The daemon never touches the clipboard (the tray does the read/write itself),
 so it can never crash the portal or lock input. Install `wl-clipboard`
-(`sudo apt install wl-clipboard`). The KVM itself is unaffected either way.
+(`sudo apt install wl-clipboard`) for Wayland, or `xclip` (`sudo apt install
+xclip`) for X11. The KVM itself is unaffected either way.

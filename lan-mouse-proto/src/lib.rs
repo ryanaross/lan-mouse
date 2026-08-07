@@ -12,14 +12,27 @@ use thiserror::Error;
 /// type: u8, time: u32, dx: f64, dy: f64
 pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
 
-/// maximum number of UTF-8 bytes carried by a [`ProtoEvent::ClipboardText`].
-/// Longer text is truncated (on a char boundary) before sending — clipboard
-/// sync is text-only and best-effort (see the decode / encode paths).
+/// maximum number of UTF-8 bytes carried by a legacy single-shot
+/// [`ProtoEvent::ClipboardText`]. Sends now go through [`ProtoEvent::ClipboardChunk`]
+/// instead (no size cap), but this bounds the decode of a `ClipboardText`
+/// datagram for back-compat.
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024;
 
-/// maximum size of any encoded message on the wire. The clipboard event
+/// maximum number of payload bytes carried by a single
+/// [`ProtoEvent::ClipboardChunk`]. Kept well under a typical path MTU (~1400 B)
+/// so a chunk datagram is never IP-fragmented: `1 tag + 3×u16 headers + u16 len
+/// + 1024 payload + DTLS/UDP/IP overhead` stays comfortably below the MTU.
+pub const MAX_CHUNK_BYTES: usize = 1024;
+
+/// upper bound on a reassembled clipboard transfer (sum of all chunk payloads).
+/// Guards the receiver against unbounded buffering; transfers over this are
+/// dropped.
+pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// maximum size of any encoded message on the wire. The legacy clipboard event
 /// (tag + u32 length + payload) dominates; the receive buffers are sized to
-/// this so a single datagram always holds one complete message.
+/// this so a single datagram always holds one complete message (a chunk message
+/// is far smaller).
 pub const MAX_MESSAGE_SIZE: usize = 1 + size_of::<u32>() + MAX_CLIPBOARD_BYTES;
 
 /// error type for protocol violations
@@ -43,7 +56,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -95,10 +108,22 @@ pub enum ProtoEvent {
     /// recognize the event type silently skip it per the
     /// forward-compat handling in the receive loop.
     Hello { commit: [u8; 8] },
-    /// Plain-text clipboard contents pushed to the peer when the cursor
-    /// crosses the shared edge. Best-effort and text-only: truncated to
-    /// [`MAX_CLIPBOARD_BYTES`] on send, last-write-wins on the receiver.
+    /// Plain-text clipboard contents pushed to the peer in a single datagram.
+    /// Legacy path, kept for back-compat decode; capped at
+    /// [`MAX_CLIPBOARD_BYTES`]. New sends use [`ProtoEvent::ClipboardChunk`].
     ClipboardText(String),
+    /// One fragment of a chunked clipboard transfer. Text is split into
+    /// `total` pieces of ≤[`MAX_CHUNK_BYTES`] raw bytes (arbitrary byte
+    /// boundaries — validity is only required for the reassembled whole),
+    /// each tagged with a per-transfer `id` and its `index`. The receiver
+    /// reassembles by `id` and validates UTF-8 once complete. Best-effort:
+    /// a dropped fragment just means that transfer didn't land.
+    ClipboardChunk {
+        id: u16,
+        index: u16,
+        total: u16,
+        data: Vec<u8>,
+    },
 }
 
 impl Display for ProtoEvent {
@@ -122,6 +147,15 @@ impl Display for ProtoEvent {
             }
             // never log the contents — clipboard text may be sensitive
             ProtoEvent::ClipboardText(s) => write!(f, "clipboard({} bytes)", s.len()),
+            ProtoEvent::ClipboardChunk {
+                index, total, data, ..
+            } => write!(
+                f,
+                "clipboard-chunk {}/{} ({} bytes)",
+                index + 1,
+                total,
+                data.len()
+            ),
         }
     }
 }
@@ -142,6 +176,7 @@ pub enum EventType {
     Ack,
     Hello,
     ClipboardText,
+    ClipboardChunk,
 }
 
 impl ProtoEvent {
@@ -166,6 +201,7 @@ impl ProtoEvent {
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
             ProtoEvent::ClipboardText(_) => EventType::ClipboardText,
+            ProtoEvent::ClipboardChunk { .. } => EventType::ClipboardChunk,
         }
     }
 }
@@ -244,6 +280,22 @@ impl ProtoEvent {
                     .to_owned();
                 Ok(Self::ClipboardText(text))
             }
+            EventType::ClipboardChunk => {
+                let id = decode_u16(&mut buf)?;
+                let index = decode_u16(&mut buf)?;
+                let total = decode_u16(&mut buf)?;
+                let len = decode_u16(&mut buf)? as usize;
+                if len > MAX_CHUNK_BYTES || len > buf.len() {
+                    return Err(ProtocolError::InvalidLength(len));
+                }
+                let data = buf[..len].to_vec();
+                Ok(Self::ClipboardChunk {
+                    id,
+                    index,
+                    total,
+                    data,
+                })
+            }
         }
     }
 }
@@ -317,6 +369,19 @@ impl ProtoEvent {
                 buf.extend_from_slice(&(len as u32).to_be_bytes());
                 buf.extend_from_slice(&text.as_bytes()[..len]);
             }
+            ProtoEvent::ClipboardChunk {
+                id,
+                index,
+                total,
+                data,
+            } => {
+                buf.extend_from_slice(&id.to_be_bytes());
+                buf.extend_from_slice(&index.to_be_bytes());
+                buf.extend_from_slice(&total.to_be_bytes());
+                let len = data.len().min(MAX_CHUNK_BYTES);
+                buf.extend_from_slice(&(len as u16).to_be_bytes());
+                buf.extend_from_slice(&data[..len]);
+            }
         }
         buf
     }
@@ -351,6 +416,7 @@ macro_rules! decode_impl {
 }
 
 decode_impl!(u8);
+decode_impl!(u16);
 decode_impl!(u32);
 decode_impl!(i32);
 decode_impl!(f32);
@@ -385,7 +451,9 @@ mod tests {
             ProtoEvent::Ping,
             ProtoEvent::Pong(true),
             ProtoEvent::Pong(false),
-            ProtoEvent::Hello { commit: *b"abcd1234" },
+            ProtoEvent::Hello {
+                commit: *b"abcd1234",
+            },
             ProtoEvent::Input(Event::Pointer(PointerEvent::Motion {
                 time: 7,
                 dx: 12.5,
@@ -481,7 +549,13 @@ mod tests {
 
     #[test]
     fn clipboard_text_roundtrips() {
-        for case in ["", "hello", "a\tb\nc", "🦀 μ ß 日本語 — dash", &"x".repeat(1000)] {
+        for case in [
+            "",
+            "hello",
+            "a\tb\nc",
+            "🦀 μ ß 日本語 — dash",
+            &"x".repeat(1000),
+        ] {
             assert_eq!(clipboard_roundtrip(case), case, "mismatch for {case:?}");
         }
     }
@@ -504,6 +578,50 @@ mod tests {
         assert!(text.starts_with(&decoded), "truncation must be a prefix");
         // every retained byte is valid UTF-8 (decode would have errored otherwise)
         assert_eq!(decoded.len() % 4, 0, "must cut on a 4-byte-char boundary");
+    }
+
+    #[test]
+    fn clipboard_chunk_roundtrips() {
+        let data = (0..MAX_CHUNK_BYTES as u32)
+            .map(|i| i as u8)
+            .collect::<Vec<_>>();
+        let ev = ProtoEvent::ClipboardChunk {
+            id: 0xBEEF,
+            index: 3,
+            total: 9,
+            data: data.clone(),
+        };
+        let buf = ev.encode();
+        assert!(
+            buf.len() <= MAX_MESSAGE_SIZE,
+            "encoded chunk is {} bytes, over MAX_MESSAGE_SIZE {MAX_MESSAGE_SIZE}",
+            buf.len()
+        );
+        match ProtoEvent::decode(&buf).expect("decodable") {
+            ProtoEvent::ClipboardChunk {
+                id,
+                index,
+                total,
+                data: decoded,
+            } => {
+                assert_eq!(id, 0xBEEF);
+                assert_eq!(index, 3);
+                assert_eq!(total, 9);
+                assert_eq!(decoded, data);
+            }
+            other => panic!("expected chunk, got `{other}`"),
+        }
+    }
+
+    #[test]
+    fn clipboard_chunk_bogus_length_is_rejected() {
+        // tag + id + index + total + u16 length claiming 500 bytes, no payload.
+        let mut buf = vec![EventType::ClipboardChunk as u8];
+        buf.extend_from_slice(&1u16.to_be_bytes()); // id
+        buf.extend_from_slice(&0u16.to_be_bytes()); // index
+        buf.extend_from_slice(&1u16.to_be_bytes()); // total
+        buf.extend_from_slice(&500u16.to_be_bytes()); // len, but no data
+        assert!(ProtoEvent::decode(&buf).is_err());
     }
 
     #[test]

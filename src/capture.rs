@@ -82,6 +82,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        enable_on_startup: bool,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -98,6 +99,7 @@ impl Capture {
             state: Default::default(),
             enter_frac: 0.5,
             cross_suppressed_until: None,
+            enable_on_startup,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -189,6 +191,10 @@ struct CaptureTask {
     /// emulation was recently reported disabled. See
     /// [`CROSS_SUPPRESS_AFTER_DISABLED`].
     cross_suppressed_until: Option<Instant>,
+    /// request capture immediately on startup. When false the task idles until
+    /// an explicit `EnableCapture` (`lan-mouse cli enable-capture`), so a
+    /// receive-only machine never pops a permission dialog it doesn't need.
+    enable_on_startup: bool,
 }
 
 impl CaptureTask {
@@ -223,9 +229,30 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        if !self.enable_on_startup {
+            log::info!(
+                "input capture disabled on startup - run `lan-mouse cli enable-capture` to request it"
+            );
+            if !self.wait_for_enable().await {
+                return;
+            }
+        }
         loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
+                // Never re-request after an explicit denial: on GNOME every
+                // attempt pops a fresh InputCapture dialog, so a 2s retry turns
+                // a single "no" into an unclosable prompt storm that wedges the
+                // shell. Wait for the user to ask for it instead.
+                if e.cancelled_by_user() {
+                    log::warn!(
+                        "input capture was denied - not retrying; run `lan-mouse cli enable-capture` to request it again"
+                    );
+                    if !self.wait_for_enable().await {
+                        return;
+                    }
+                    continue;
+                }
             }
             loop {
                 tokio::select! {
@@ -248,6 +275,27 @@ impl CaptureTask {
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
+            }
+        }
+    }
+
+    /// Idle until capture is explicitly (re-)enabled, while still tracking
+    /// client add/remove so the barriers are correct once it starts.
+    ///
+    /// Returns `false` if the task was cancelled and should exit.
+    async fn wait_for_enable(&mut self) -> bool {
+        loop {
+            tokio::select! {
+                r = self.request_rx.recv() => match r.expect("channel closed") {
+                    CaptureRequest::Reenable => return true,
+                    CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
+                    CaptureRequest::Destroy(h) => self.remove_capture(h),
+                    CaptureRequest::Release => { /* capture inactive => ignore */ }
+                    CaptureRequest::SetReleaseBind(bind) => {
+                        self.release_bind.borrow_mut().clone_from(&bind);
+                    }
+                },
+                _ = self.cancellation_token.cancelled() => return false,
             }
         }
     }
@@ -417,8 +465,7 @@ impl CaptureTask {
             // A refused crossing because the peer's emulation is disabled must
             // not turn into a re-cross storm: back off before trying again.
             if matches!(e, LanMouseConnectionError::TargetEmulationDisabled) {
-                self.cross_suppressed_until =
-                    Some(Instant::now() + CROSS_SUPPRESS_AFTER_DISABLED);
+                self.cross_suppressed_until = Some(Instant::now() + CROSS_SUPPRESS_AFTER_DISABLED);
             }
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             self.active_client = None;

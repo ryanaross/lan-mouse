@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
@@ -75,6 +76,26 @@ struct ConfigToml {
     /// the display and needs no config.
     screen_width: Option<u32>,
     screen_height: Option<u32>,
+    /// request input capture as soon as the service starts (default: true).
+    /// Set false on a receive-only machine: capture then stays idle until an
+    /// explicit `enable-capture`, so no permission dialog is raised at boot.
+    capture_on_startup: Option<bool>,
+    /// exit the daemon after this many seconds without a peer driving this
+    /// device (default: never). Receiver-side knob: while lan-mouse runs it
+    /// holds a screensaver inhibitor and keeps a libei stream attached, so the
+    /// desktop can never idle → lock. Shutting down instead hands the session
+    /// back to the compositor; something has to bring the daemon back for the
+    /// next crossing (see `desktop-setup.md`). Ignored while input capture is
+    /// armed, since re-arming it costs a portal dialog.
+    idle_exit_secs: Option<u64>,
+    /// exit the daemon after this many seconds with no peer *connected* at all
+    /// (default: never). Complements `idle_exit_secs`: that one measures input,
+    /// this one measures presence, and whichever fires first exits. A connected
+    /// peer keeps pinging every 500ms even while its user works locally, so this
+    /// stays up through a long pause and only fires once the peer really went
+    /// away (lid shut, off the LAN). Same exception: ignored while input capture
+    /// is armed.
+    disconnect_exit_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -427,6 +448,34 @@ impl Config {
             .or(self.config_toml.as_ref().and_then(|c| c.emulation_backend))
     }
 
+    /// whether to request input capture immediately on startup
+    pub fn capture_on_startup(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.capture_on_startup)
+            .unwrap_or(true)
+    }
+
+    /// how long to wait without any peer driving this device before exiting,
+    /// or `None` (also for `0`) to keep running forever.
+    pub fn idle_exit_timeout(&self) -> Option<Duration> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.idle_exit_secs)
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+    }
+
+    /// how long to wait with no peer connected before exiting, or `None` (also
+    /// for `0`) to keep running forever.
+    pub fn disconnect_exit_timeout(&self) -> Option<Duration> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.disconnect_exit_secs)
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+    }
+
     /// this device's screen resolution (width, height) for enter-point warping,
     /// or `None` if not fully configured (then the receiver keeps its last
     /// cursor position on entry).
@@ -487,7 +536,7 @@ impl Config {
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
-        log::info!("reading config from {:?}", &self.config_path);
+        log::info!("reading config from {:?}", self.config_path);
 
         let current_config = fs::read_to_string(&self.config_path)?;
         let current_config = match current_config.parse::<DocumentMut>() {
@@ -517,7 +566,7 @@ impl Config {
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
-        log::info!("writing config to {:?}", &self.config_path);
+        log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
         let new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");

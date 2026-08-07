@@ -1,9 +1,10 @@
 use crate::config::local_commit;
-use crate::text_transfer;
+use crate::cursor_track::CursorTracker;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::text_transfer;
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -46,6 +47,16 @@ pub(crate) enum EmulationEvent {
     Disconnected {
         addr: SocketAddr,
     },
+    /// a peer handed the cursor back — it is no longer driving this device.
+    /// distinct from [`EmulationEvent::Disconnected`]: the connection is still
+    /// up, only the input session ended.
+    Left {
+        addr: SocketAddr,
+    },
+    /// a peer sent input we emulated. Rate limited to at most one per second,
+    /// so it can drive an idle timer without spamming the service with one
+    /// event per pointer motion.
+    Activity,
     /// the port of the listener has changed
     PortChanged(Result<u16, ListenerCreationError>),
     /// emulation was disabled
@@ -88,6 +99,8 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            screen,
+            cursors: Default::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -136,13 +149,25 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    /// this device's screen resolution, needed to know where the edges are
+    screen: Option<(u32, u32)>,
+    /// estimated cursor position per peer currently driving this device, so the
+    /// pointer can be handed back without an input-capture session of our own.
+    /// See [`crate::cursor_track`].
+    cursors: HashMap<SocketAddr, CursorTracker>,
 }
 
 impl ListenTask {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        // matches the 1s per-peer timeout enforced below: a longer tick would
+        // delay noticing a peer that vanished (lid closed) by up to a tick.
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
         let mut last_response = HashMap::new();
+        /// rate limit for [`EmulationEvent::Activity`]
+        const ACTIVITY_INTERVAL: Duration = Duration::from_secs(1);
+        let mut activity_sent: Option<Instant> = None;
         let mut rejected_connections = HashMap::new();
+        let mut clipboard = text_transfer::ClipboardReassembler::default();
         loop {
             select! {
                 e = self.listener.next() => {match e {
@@ -158,14 +183,40 @@ impl ListenTask {
                                     // place the cursor at the crossing point
                                     let (x_frac, y_frac) = enter_fractions(pos, frac);
                                     self.emulation_proxy.warp(addr, x_frac, y_frac);
+                                    // ... and start tracking it from there, so this
+                                    // peer can be released again even if we have no
+                                    // capture session of our own
+                                    if let Some(screen) = self.screen {
+                                        self.cursors.insert(
+                                            addr,
+                                            CursorTracker::new(screen, pos, x_frac, y_frac),
+                                        );
+                                    }
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                self.cursors.remove(&addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                                self.event_tx.send(EmulationEvent::Left { addr }).expect("channel closed");
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) => {
+                                if self.track_cursor(addr, &event) {
+                                    log::info!("releasing {addr}: cursor left this device");
+                                    self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                                    // we asked the peer to take the cursor back, so
+                                    // stop counting it as driving us right away —
+                                    // its `Leave` may never arrive (it can be lost,
+                                    // see `capture.rs`).
+                                    self.event_tx.send(EmulationEvent::Left { addr }).expect("channel closed");
+                                }
+                                if activity_sent.is_none_or(|i| i.elapsed() >= ACTIVITY_INTERVAL) {
+                                    activity_sent = Some(Instant::now());
+                                    self.event_tx.send(EmulationEvent::Activity).expect("channel closed");
+                                }
+                                self.emulation_proxy.consume(event, addr);
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
@@ -187,6 +238,12 @@ impl ListenTask {
                             // local tray reads — never touch the OS clipboard
                             // here (that portal path crashed input, see §10).
                             ProtoEvent::ClipboardText(text) => text_transfer::write_inbox(&text),
+                            // chunked text transfer: reassemble fragments, then
+                            // write_inbox once complete (never touch the OS
+                            // clipboard here — that portal path crashed input).
+                            ProtoEvent::ClipboardChunk { id, index, total, data } => {
+                                clipboard.feed(id, index, total, data);
+                            }
                             _ => {}
                         }
                     }
@@ -208,7 +265,18 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        // our own capture got there first — don't also ask via
+                        // the tracked-cursor path
+                        if let Some(cursor) = self.cursors.get_mut(&addr) {
+                            cursor.mark_released();
+                        }
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                        // as above: our own capture took the cursor back, so the
+                        // peer is no longer driving us whether or not its `Leave`
+                        // makes it here.
+                        self.event_tx.send(EmulationEvent::Left { addr }).expect("channel closed");
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -220,6 +288,7 @@ impl ListenTask {
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
+                            self.cursors.remove(&addr);
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
@@ -232,6 +301,22 @@ impl ListenTask {
         }
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
+    }
+
+    /// Fold a peer's input event into our estimate of where it has moved this
+    /// device's cursor.
+    ///
+    /// Returns true when the cursor has been pushed back out through the edge it
+    /// entered by, meaning the peer should take the pointer back. This is the
+    /// return path for a device with no capture session of its own — see
+    /// [`crate::cursor_track`].
+    fn track_cursor(&mut self, addr: SocketAddr, event: &Event) -> bool {
+        let Event::Pointer(PointerEvent::Motion { dx, dy, .. }) = event else {
+            return false;
+        };
+        self.cursors
+            .get_mut(&addr)
+            .is_some_and(|cursor| cursor.motion(*dx, *dy))
     }
 }
 
@@ -370,7 +455,11 @@ impl EmulationTask {
     }
 
     /// look up the emulation handle for a peer, creating it on first use
-    async fn handle_for(&mut self, emulation: &mut InputEmulation, addr: SocketAddr) -> EmulationHandle {
+    async fn handle_for(
+        &mut self,
+        emulation: &mut InputEmulation,
+        addr: SocketAddr,
+    ) -> EmulationHandle {
         match self.handles.get(&addr) {
             Some(&handle) => handle,
             None => {

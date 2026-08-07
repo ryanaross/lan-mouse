@@ -26,11 +26,40 @@ def is_active():
         ["systemctl", "--user", "is-active", "--quiet", UNIT]
     ).returncode == 0
 
+def _is_wayland():
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+
+def clipboard_read():
+    # Session-aware clipboard read: prefer wl-clipboard under Wayland, xclip/xsel
+    # under X11 (the desktop can be switched between the two), falling back to
+    # whatever tool is actually installed if session detection is inconclusive.
+    if _is_wayland() and shutil.which("wl-paste"):
+        return subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+    if shutil.which("xclip"):
+        return subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, text=True).stdout
+    if shutil.which("xsel"):
+        return subprocess.run(["xsel", "-b"], capture_output=True, text=True).stdout
+    if shutil.which("wl-paste"):
+        return subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+    return None
+
+def clipboard_write_cmd(path):
+    # Mirrors clipboard_read()'s tool selection for writes.
+    if _is_wayland() and shutil.which("wl-copy"):
+        return "wl-copy < {}".format(path)
+    if shutil.which("xclip"):
+        return "xclip -selection clipboard -i < {}".format(path)
+    if shutil.which("xsel"):
+        return "xsel -b -i < {}".format(path)
+    if shutil.which("wl-copy"):
+        return "wl-copy < {}".format(path)
+    return None
+
 def auto_copy_new_inbox():
     # When the daemon writes newly received text to the inbox, put it straight
-    # onto the local clipboard (via wl-copy — NOT the portal). This makes the
-    # transfer feel automatic while staying portal-safe. Skips the very first
-    # poll so we don't re-copy stale text on startup.
+    # onto the local clipboard (NOT the portal). This makes the transfer feel
+    # automatic while staying portal-safe. Skips the very first poll so we
+    # don't re-copy stale text on startup.
     global _last_inbox_mtime
     try:
         mtime = os.path.getmtime(INBOX)
@@ -42,8 +71,9 @@ def auto_copy_new_inbox():
     if mtime == _last_inbox_mtime:
         return
     _last_inbox_mtime = mtime
-    if shutil.which("wl-copy"):
-        subprocess.Popen("wl-copy < {}".format(INBOX), shell=True)
+    cmd = clipboard_write_cmd(INBOX)
+    if cmd:
+        subprocess.Popen(cmd, shell=True)
         try:
             with open(INBOX) as f:
                 n = len(f.read())
@@ -68,29 +98,17 @@ def view_logs():
     subprocess.Popen(["notify-send", "lan-mouse", "no terminal emulator found for logs"])
 
 def send_clipboard():
-    # Portal-free text transfer: read the Wayland clipboard (wl-paste, NOT the
-    # portal) and pipe it to the daemon, which forwards it to the peer.
-    if not shutil.which("wl-paste"):
-        notify("install wl-clipboard for text transfer")
+    # Portal-free text transfer: read the local clipboard (NOT the portal) and
+    # pipe it to the daemon, which forwards it to the peer.
+    text = clipboard_read()
+    if text is None:
+        notify("install wl-clipboard (Wayland) or xclip (X11) for text transfer")
         return
-    text = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
     if not text:
         notify("clipboard is empty — nothing to send")
         return
     subprocess.run("{} cli send-text".format(BIN), shell=True, input=text, text=True)
     notify("sent {} chars → peer".format(len(text)))
-
-def paste_received():
-    # Manual fallback: put the last received text (inbox file) onto the local
-    # clipboard via wl-copy (portal-free). Normally auto-copied on arrival.
-    if not shutil.which("wl-copy"):
-        notify("install wl-clipboard for text transfer")
-        return
-    if os.path.exists(INBOX):
-        subprocess.Popen("wl-copy < {}".format(INBOX), shell=True)
-        notify("received text → clipboard")
-    else:
-        notify("no received text yet")
 
 ind = AppIndicator3.Indicator.new(
     "lan-mouse", "input-mouse", AppIndicator3.IndicatorCategory.APPLICATION_STATUS
@@ -113,7 +131,6 @@ add("Stop", lambda: subprocess.Popen(["systemctl", "--user", "stop", UNIT]))
 add("View logs", view_logs)
 menu.append(Gtk.SeparatorMenuItem())
 add("Send clipboard → peer", send_clipboard)
-add("Paste received text", paste_received)
 menu.append(Gtk.SeparatorMenuItem())
 add("Quit indicator", Gtk.main_quit)
 menu.show_all()
