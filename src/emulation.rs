@@ -1,6 +1,7 @@
 use crate::config::local_commit;
 use crate::cursor_track::CursorTracker;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::screen_layout::ScreenLayout;
 use crate::text_transfer;
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
@@ -89,9 +90,9 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
-        screen: Option<(u32, u32)>,
+        screen: Option<ScreenLayout>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend, screen);
+        let emulation_proxy = EmulationProxy::new(backend, screen.as_ref().map(ScreenLayout::size));
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -149,8 +150,8 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
-    /// this device's screen resolution, needed to know where the edges are
-    screen: Option<(u32, u32)>,
+    /// this device's monitor layout, needed to know where the edges are
+    screen: Option<ScreenLayout>,
     /// estimated cursor position per peer currently driving this device, so the
     /// pointer can be handed back without an input-capture session of our own.
     /// See [`crate::cursor_track`].
@@ -181,15 +182,26 @@ impl ListenTask {
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     // place the cursor at the crossing point
-                                    let (x_frac, y_frac) = enter_fractions(pos, frac);
+                                    let (x_frac, y_frac) = match self.screen.as_ref() {
+                                        Some(layout) => layout.enter_fractions(pos, frac),
+                                        // no layout: the backend places the cursor
+                                        // itself if it can (macOS queries the
+                                        // display), so still aim at the edge
+                                        None => edge_fractions(pos, frac),
+                                    };
                                     self.emulation_proxy.warp(addr, x_frac, y_frac);
                                     // ... and start tracking it from there, so this
                                     // peer can be released again even if we have no
                                     // capture session of our own
-                                    if let Some(screen) = self.screen {
+                                    if let Some(layout) = self.screen.as_ref() {
                                         self.cursors.insert(
                                             addr,
-                                            CursorTracker::new(screen, pos, x_frac, y_frac),
+                                            CursorTracker::new(
+                                                layout.size(),
+                                                pos,
+                                                x_frac,
+                                                y_frac,
+                                            ),
                                         );
                                     }
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
@@ -552,7 +564,12 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
 /// Map an edge (the `Enter` position, i.e. which edge of THIS device the cursor
 /// enters from) plus the along-edge fraction to normalized screen coordinates
 /// (0.0–1.0) for the enter-point warp.
-fn enter_fractions(pos: Position, frac: f32) -> (f32, f32) {
+///
+/// Used when this device has no known monitor layout, and so nothing better to
+/// say than "somewhere along that edge". With a layout,
+/// [`ScreenLayout::enter_fractions`] places the cursor on the monitor that
+/// actually touches the edge.
+fn edge_fractions(pos: Position, frac: f32) -> (f32, f32) {
     let frac = frac.clamp(0.0, 1.0);
     match pos {
         Position::Left => (0.0, frac),

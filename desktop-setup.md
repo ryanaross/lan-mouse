@@ -52,12 +52,20 @@ capture and `libei` for emulation, so no backend overrides are needed:
 ```toml
 port = 4242
 release_bind = [ "KeyLeftCtrl", "KeyLeftShift", "KeyLeftMeta", "KeyLeftAlt" ]
-# this desktop's screen resolution — lets the cursor enter at the crossing
-# point instead of resuming its last position (libei can only position via a
-# relative "corner-pin", which needs the size). Omit both to keep the old
-# resume-last-position behaviour.
-screen_width = 2560
-screen_height = 1440
+# this desktop's screen geometry — lets the cursor enter at the crossing point
+# instead of resuming its last position (libei can only position via a relative
+# "corner-pin", which needs the size), and tells the return path where the edges
+# are. Normally you want NEITHER of these set: the layout is read from
+# gnome-shell (org.gnome.Mutter.DisplayConfig) at startup, which is the only way
+# to get a multi-monitor desktop right.
+#
+# Set them only to override a compositor that won't answer. They then describe
+# the WHOLE VIRTUAL DESKTOP, not one monitor — two 1920x1080 monitors side by
+# side are 3840x1080. Getting this wrong is not subtle: with half the real
+# width, the cursor enters at the seam between the monitors and the return path
+# throws it back to the Mac from the middle of the desktop.
+# screen_width = 3840
+# screen_height = 1080
 # Don't request the InputCapture portal at startup (default: true). GNOME pops
 # an "allow remote control" dialog every time capture starts and it can't be
 # persisted, so on a mostly-receiving desktop leave capture off at boot and turn
@@ -144,8 +152,11 @@ The bidirectional build uses these two GNOME portals (the clipboard portal is
 > point (`src/cursor_track.rs`) and asks the Mac to take it back once you shove
 > it ~24 px past the edge it came in through. That path is pure emulation, so it
 > works with capture off, denied, or torn down — the cursor can't get stranded
-> here. It needs `screen_width`/`screen_height` set (§4) to know where the edge
-> is; without them the desktop won't guess, and capture is the only way back.
+> here. It needs to know where the edge is, which it reads from gnome-shell at
+> startup (§4); if that query fails and `screen_width`/`screen_height` aren't
+> set either, the desktop won't guess, and capture is the only way back. Check
+> the `screen layout:` line in the log if the cursor comes back too early — a
+> layout that's a monitor short puts the "edge" in the middle of the desktop.
 >
 > Two guards keep that dialog from becoming a prompt storm:
 > - `capture_on_startup = false` (§4) — capture idles at boot and never asks

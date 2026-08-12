@@ -8,6 +8,7 @@ use crate::{
     emulation::{Emulation, EmulationEvent},
     idle_inhibit::ScreenSaverInhibitor,
     listen::{LanMouseListener, ListenerCreationError},
+    screen_layout::{self, ScreenLayout},
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
@@ -242,6 +243,24 @@ struct Incoming {
     pos: Position,
 }
 
+/// This device's monitor layout, for the receiver half.
+///
+/// `screen_width` / `screen_height` win if set — a hand-written override for a
+/// compositor we can't ask — otherwise the compositor is asked. `None` means
+/// this device doesn't know where its edges are, and so neither warps the
+/// cursor on entry nor tracks it (see [`crate::cursor_track`]).
+async fn screen_layout(config: &Config) -> Option<ScreenLayout> {
+    let layout = match config.screen() {
+        Some((w, h)) => Some(ScreenLayout::single(w, h)),
+        None => screen_layout::detect().await,
+    };
+    match &layout {
+        Some(layout) => log::info!("screen layout: {layout}"),
+        None => log::info!("screen layout unknown: entry warp and cursor tracking are off"),
+    }
+    layout
+}
+
 impl Service {
     pub async fn new(config: Config) -> Result<Self, ServiceError> {
         let client_manager = ClientManager::default();
@@ -274,7 +293,7 @@ impl Service {
             config.capture_on_startup(),
         );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener, config.screen());
+        let emulation = Emulation::new(emulation_backend, listener, screen_layout(&config).await);
 
         // create dns resolver
         let resolver = DnsResolver::new()?;

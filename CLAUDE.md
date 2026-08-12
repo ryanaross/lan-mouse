@@ -61,6 +61,7 @@ Root crate (`src/`):
 - **`connect.rs` / `listen.rs` / `crypto.rs`** — outgoing DTLS connection, incoming DTLS listener, cert generation + sha256 fingerprint auth. Peers authorize each other by fingerprint (`[authorized_fingerprints]`); bidirectional use requires both sides to have the other's.
 - **`client.rs`** — per-client handles and the active/inactive state that prevents feedback loops (a machine either sends or receives, never both at once).
 - **`cursor_track.rs`** *(fork)* — receiver-side dead-reckoning of the emulated cursor from the known entry point, so a machine with **no** capture session can still push the pointer back out the edge it came in through.
+- **`screen_layout.rs`** *(fork)* — where this device's screen edges are. Reads the monitor layout from `org.gnome.Mutter.DisplayConfig` (session bus, same rationale as `idle_inhibit.rs`); `screen_width`/`screen_height` are only an override now. The unit is the **virtual desktop**, not a monitor — a layout one monitor short puts the release edge in the middle of the screen and bounces the cursor back mid-desktop.
 - **`idle_inhibit.rs`** *(fork)* — holds an `org.freedesktop.ScreenSaver` inhibitor on the **session bus** (deliberately not the Inhibit portal) while emulation is up. Without it GNOME idles → locks → tears down the libei stream and refuses to recreate it, and input streams into a no-op until a manual restart.
 - **`text_transfer.rs`** *(fork)* — clipboard replacement. The daemon never touches the OS clipboard; received text goes to an inbox file that the tray reads on demand (`pbcopy`/`wl-copy`), and `lan-mouse cli send-text` pushes stdin the other way. The old auto-sync clipboard crashed the GNOME portal and wedged input — don't reintroduce it.
 
@@ -73,7 +74,7 @@ Root crate (`src/`):
 
 ## Config
 
-`~/.config/lan-mouse/config.toml`; `config.toml` at the repo root is the upstream example. Fork-specific keys are documented in `src/config.rs` (`ConfigToml`): `capture_on_startup`, `screen_width`/`screen_height` (libei receiver only — lets the cursor enter at the crossing point, since libei can only position via a relative corner-pin), plus per-client `enter_hook`. CLI edits (`add-client`, `authorize-key`, …) are in-memory until `lan-mouse cli save-config`.
+`~/.config/lan-mouse/config.toml`; `config.toml` at the repo root is the upstream example. Fork-specific keys are documented in `src/config.rs` (`ConfigToml`): `capture_on_startup`, `screen_width`/`screen_height` (libei receiver only, and now just an override for `screen_layout.rs` — normally unset), plus per-client `enter_hook`. CLI edits (`add-client`, `authorize-key`, …) are in-memory until `lan-mouse cli save-config`.
 
 ## Conventions
 

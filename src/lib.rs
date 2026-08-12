@@ -12,5 +12,6 @@ pub mod emulation_test;
 mod handoff_test;
 mod idle_inhibit;
 mod listen;
+mod screen_layout;
 pub mod service;
 mod text_transfer;

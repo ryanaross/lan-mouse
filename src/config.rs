@@ -70,10 +70,16 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
-    /// this device's screen resolution, used (libei receiver only) to place the
-    /// cursor at the crossing point on entry instead of resuming its last
-    /// position. Both must be set to take effect. On macOS this is queried from
-    /// the display and needs no config.
+    /// override for this device's screen geometry, used (libei receiver only)
+    /// to place the cursor at the crossing point on entry instead of resuming
+    /// its last position, and to know where the edges are for the return trip.
+    /// Both must be set to take effect.
+    ///
+    /// Normally leave these unset: the layout is read from the compositor (see
+    /// [`crate::screen_layout`]), which is the only way to get a multi-monitor
+    /// desktop right. Set by hand they describe the whole *virtual desktop*,
+    /// not one monitor. On macOS the backend queries the display itself and
+    /// neither is needed.
     screen_width: Option<u32>,
     screen_height: Option<u32>,
     /// request input capture as soon as the service starts (default: true).
@@ -476,9 +482,8 @@ impl Config {
             .map(Duration::from_secs)
     }
 
-    /// this device's screen resolution (width, height) for enter-point warping,
-    /// or `None` if not fully configured (then the receiver keeps its last
-    /// cursor position on entry).
+    /// the configured override for this device's virtual desktop size
+    /// (width, height), or `None` to let the compositor be asked instead.
     pub fn screen(&self) -> Option<(u32, u32)> {
         let toml = self.config_toml.as_ref()?;
         Some((toml.screen_width?, toml.screen_height?))
