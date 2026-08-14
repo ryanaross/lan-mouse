@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    sync::{Arc, Mutex},
 };
 
 use input_event::{Event, KeyboardEvent};
@@ -21,6 +22,25 @@ mod error;
 mod remap;
 
 pub type EmulationHandle = u64;
+
+/// This device's virtual-desktop size in px, shared with whoever resolves it.
+///
+/// Shared rather than passed by value because it changes under a running
+/// backend: a monitor that was asleep when the daemon started shows up later,
+/// and re-creating emulation to pick that up would mean another portal dialog.
+/// Unset means the size isn't known and the backend shouldn't warp.
+#[derive(Clone, Default)]
+pub struct ScreenSize(Arc<Mutex<Option<(u32, u32)>>>);
+
+impl ScreenSize {
+    pub fn get(&self) -> Option<(u32, u32)> {
+        *self.0.lock().expect("screen size lock")
+    }
+
+    pub fn set(&self, size: Option<(u32, u32)>) {
+        *self.0.lock().expect("screen size lock") = size;
+    }
+}
 
 /// The ordered list of backends to try when the config does not pin one
 /// (`emulation_backend` unset → auto).
@@ -78,11 +98,11 @@ pub struct InputEmulation {
 impl InputEmulation {
     async fn with_backend(
         backend: Backend,
-        screen: Option<(u32, u32)>,
+        screen: ScreenSize,
     ) -> Result<InputEmulation, EmulationCreationError> {
         let emulation: Box<dyn Emulation> = match backend {
             #[cfg(libei)]
-            Backend::Libei => Box::new(libei::LibeiEmulation::new(screen).await?),
+            Backend::Libei => Box::new(libei::LibeiEmulation::new(screen.clone()).await?),
             #[cfg(target_os = "macos")]
             Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
@@ -95,12 +115,12 @@ impl InputEmulation {
         })
     }
 
-    /// `screen` is this receiver's screen resolution (width, height), used by
-    /// the libei backend to place the cursor at the crossing point on enter
-    /// (see [`InputEmulation::enter`]). `None` disables that warp.
+    /// `screen` is this receiver's virtual-desktop size, used by the libei
+    /// backend to place the cursor at the crossing point on enter (see
+    /// [`InputEmulation::enter`]). Unset disables that warp.
     pub async fn new(
         backend: Option<Backend>,
-        screen: Option<(u32, u32)>,
+        screen: ScreenSize,
     ) -> Result<InputEmulation, EmulationCreationError> {
         if let Some(backend) = backend {
             let b = Self::with_backend(backend, screen).await;
@@ -111,7 +131,7 @@ impl InputEmulation {
         }
 
         for backend in auto_backends() {
-            match Self::with_backend(backend, screen).await {
+            match Self::with_backend(backend, screen.clone()).await {
                 Ok(b) => {
                     log::info!("using emulation backend: {backend}");
                     return Ok(b);
@@ -247,7 +267,7 @@ mod tests {
     /// `Dummy` backend so no real hardware/permissions are involved.
     #[tokio::test]
     async fn dummy_backend_tracks_and_releases_stuck_keys() {
-        let mut emu = InputEmulation::new(Some(Backend::Dummy), None)
+        let mut emu = InputEmulation::new(Some(Backend::Dummy), ScreenSize::default())
             .await
             .expect("dummy backend");
         let handle: EmulationHandle = 1;
@@ -310,7 +330,7 @@ mod tests {
     /// stuck modifier can't outlive the emulation.
     #[tokio::test]
     async fn terminate_releases_all_handles() {
-        let mut emu = InputEmulation::new(Some(Backend::Dummy), None)
+        let mut emu = InputEmulation::new(Some(Backend::Dummy), ScreenSize::default())
             .await
             .expect("dummy backend");
         let handle: EmulationHandle = 7;

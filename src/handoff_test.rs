@@ -32,7 +32,7 @@ use crate::{
     crypto,
     emulation::{Emulation, EmulationEvent},
     listen::LanMouseListener,
-    screen_layout::{Rect, ScreenLayout},
+    screen_layout::{Rect, ScreenLayout, SharedLayout},
 };
 
 /// A single-monitor receiver, as `screen_width` / `screen_height` would supply
@@ -94,7 +94,11 @@ impl Receiver {
         let listener = LanMouseListener::new(port, cert, authorized)
             .await
             .expect("listener");
-        let emulation = Emulation::new(Some(input_emulation::Backend::Dummy), listener, screen);
+        let emulation = Emulation::new(
+            Some(input_emulation::Backend::Dummy),
+            listener,
+            SharedLayout::new(screen),
+        );
         Self { emulation, port }
     }
 

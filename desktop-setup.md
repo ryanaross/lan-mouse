@@ -56,8 +56,9 @@ release_bind = [ "KeyLeftCtrl", "KeyLeftShift", "KeyLeftMeta", "KeyLeftAlt" ]
 # instead of resuming its last position (libei can only position via a relative
 # "corner-pin", which needs the size), and tells the return path where the edges
 # are. Normally you want NEITHER of these set: the layout is read from
-# gnome-shell (org.gnome.Mutter.DisplayConfig) at startup, which is the only way
-# to get a multi-monitor desktop right.
+# gnome-shell (org.gnome.Mutter.DisplayConfig) and followed as monitors are
+# plugged, woken or rearranged, which is the only way to get a multi-monitor
+# desktop right.
 #
 # Set them only to override a compositor that won't answer. They then describe
 # the WHOLE VIRTUAL DESKTOP, not one monitor — two 1920x1080 monitors side by
@@ -152,11 +153,13 @@ The bidirectional build uses these two GNOME portals (the clipboard portal is
 > point (`src/cursor_track.rs`) and asks the Mac to take it back once you shove
 > it ~24 px past the edge it came in through. That path is pure emulation, so it
 > works with capture off, denied, or torn down — the cursor can't get stranded
-> here. It needs to know where the edge is, which it reads from gnome-shell at
-> startup (§4); if that query fails and `screen_width`/`screen_height` aren't
-> set either, the desktop won't guess, and capture is the only way back. Check
-> the `screen layout:` line in the log if the cursor comes back too early — a
-> layout that's a monitor short puts the "edge" in the middle of the desktop.
+> here. It needs to know where the edge is, which it reads from gnome-shell
+> (§4); if that query fails and `screen_width`/`screen_height` aren't set
+> either, the desktop won't guess, and capture is the only way back. Check the
+> `screen layout:` line in the log if the cursor comes back too early — a layout
+> that's a monitor short puts the "edge" in the middle of the desktop. A monitor
+> that is *asleep* is absent from gnome-shell's answer, which is why the layout
+> is re-read on every `MonitorsChanged` rather than only at startup.
 >
 > Two guards keep that dialog from becoming a prompt storm:
 > - `capture_on_startup = false` (§4) — capture idles at boot and never asks

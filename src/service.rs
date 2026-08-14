@@ -8,7 +8,7 @@ use crate::{
     emulation::{Emulation, EmulationEvent},
     idle_inhibit::ScreenSaverInhibitor,
     listen::{LanMouseListener, ListenerCreationError},
-    screen_layout::{self, ScreenLayout},
+    screen_layout::{self, ScreenLayout, SharedLayout},
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
@@ -293,7 +293,12 @@ impl Service {
             config.capture_on_startup(),
         );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener, screen_layout(&config).await);
+        // the layout is shared and kept current: a monitor asleep at startup
+        // is missing from the compositor's answer, and a stale layout puts the
+        // release edge in the middle of the desktop
+        let screen = SharedLayout::new(screen_layout(&config).await);
+        screen_layout::watch(screen.clone());
+        let emulation = Emulation::new(emulation_backend, listener, screen);
 
         // create dns resolver
         let resolver = DnsResolver::new()?;

@@ -1,7 +1,7 @@
 use crate::config::local_commit;
 use crate::cursor_track::CursorTracker;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
-use crate::screen_layout::ScreenLayout;
+use crate::screen_layout::SharedLayout;
 use crate::text_transfer;
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
@@ -90,9 +90,9 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
-        screen: Option<ScreenLayout>,
+        screen: SharedLayout,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend, screen.as_ref().map(ScreenLayout::size));
+        let emulation_proxy = EmulationProxy::new(backend, screen.size());
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -150,8 +150,9 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
-    /// this device's monitor layout, needed to know where the edges are
-    screen: Option<ScreenLayout>,
+    /// this device's monitor layout, needed to know where the edges are.
+    /// Shared, because monitors come and go under a running daemon.
+    screen: SharedLayout,
     /// estimated cursor position per peer currently driving this device, so the
     /// pointer can be handed back without an input-capture session of our own.
     /// See [`crate::cursor_track`].
@@ -182,7 +183,8 @@ impl ListenTask {
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     // place the cursor at the crossing point
-                                    let (x_frac, y_frac) = match self.screen.as_ref() {
+                                    let layout = self.screen.get();
+                                    let (x_frac, y_frac) = match layout.as_ref() {
                                         Some(layout) => layout.enter_fractions(pos, frac),
                                         // no layout: the backend places the cursor
                                         // itself if it can (macOS queries the
@@ -193,7 +195,7 @@ impl ListenTask {
                                     // ... and start tracking it from there, so this
                                     // peer can be released again even if we have no
                                     // capture session of our own
-                                    if let Some(layout) = self.screen.as_ref() {
+                                    if let Some(layout) = layout.as_ref() {
                                         self.cursors.insert(
                                             addr,
                                             CursorTracker::new(
@@ -352,7 +354,7 @@ enum ProxyRequest {
 }
 
 impl EmulationProxy {
-    fn new(backend: Option<input_emulation::Backend>, screen: Option<(u32, u32)>) -> Self {
+    fn new(backend: Option<input_emulation::Backend>, screen: input_emulation::ScreenSize) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_active = Rc::new(Cell::new(false));
@@ -428,8 +430,8 @@ impl EmulationProxy {
 
 struct EmulationTask {
     backend: Option<input_emulation::Backend>,
-    /// this receiver's screen resolution, for enter-point warping (libei)
-    screen: Option<(u32, u32)>,
+    /// this receiver's virtual-desktop size, for enter-point warping (libei)
+    screen: input_emulation::ScreenSize,
     exit_requested: Rc<Cell<bool>>,
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
@@ -487,7 +489,7 @@ impl EmulationTask {
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
         log::info!("creating input emulation ...");
         let mut emulation = tokio::select! {
-            r = InputEmulation::new(self.backend, self.screen) => r?,
+            r = InputEmulation::new(self.backend, self.screen.clone()) => r?,
             // allow termination event while requesting input emulation
             _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
         };

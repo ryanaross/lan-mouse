@@ -30,7 +30,7 @@ use input_event::{Event, KeyboardEvent, PointerEvent};
 
 use crate::error::EmulationError;
 
-use super::{Emulation, EmulationHandle, error::LibeiEmulationCreationError};
+use super::{Emulation, EmulationHandle, ScreenSize, error::LibeiEmulationCreationError};
 
 // Key/scroll remaps live in `crate::remap` so they're testable off-Linux.
 
@@ -51,8 +51,10 @@ pub(crate) struct LibeiEmulation {
     libei_error: Arc<AtomicBool>,
     _remote_desktop: RemoteDesktop,
     session: Session<RemoteDesktop>,
-    /// this device's screen resolution (width, height), for enter-point warping
-    screen: Option<(u32, u32)>,
+    /// this device's virtual-desktop size, for enter-point warping. Shared, so
+    /// a monitor waking up or being rearranged is picked up without tearing the
+    /// session down (and asking for the portal again).
+    screen: ScreenSize,
 }
 
 /// Get the path to the RemoteDesktop token file
@@ -123,9 +125,7 @@ async fn get_ei_fd() -> Result<(RemoteDesktop, Session<RemoteDesktop>, OwnedFd),
 }
 
 impl LibeiEmulation {
-    pub(crate) async fn new(
-        screen: Option<(u32, u32)>,
-    ) -> Result<Self, LibeiEmulationCreationError> {
+    pub(crate) async fn new(screen: ScreenSize) -> Result<Self, LibeiEmulationCreationError> {
         let (_remote_desktop, session, eifd) = get_ei_fd().await?;
         let stream = UnixStream::from(eifd);
         stream.set_nonblocking(true)?;
@@ -278,7 +278,7 @@ impl Emulation for LibeiEmulation {
         // (mutter clamps it to 0,0), then move it by the target offset. Needs
         // the receiver's resolution from config; without it we can't compute
         // the offset, so we leave the cursor where it is.
-        let Some((w, h)) = self.screen else {
+        let Some((w, h)) = self.screen.get() else {
             return;
         };
         let now = SystemTime::now()

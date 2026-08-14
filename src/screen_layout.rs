@@ -20,6 +20,7 @@
 //! monitor that actually touches the shared edge.
 
 use lan_mouse_proto::Position;
+use std::{cell::RefCell, rc::Rc};
 
 /// A monitor's position and size in logical (scaled) pixels, in the
 /// compositor's virtual-desktop coordinate space.
@@ -152,6 +153,59 @@ impl std::fmt::Display for ScreenLayout {
     }
 }
 
+/// The layout as everyone who needs it sees it, kept current as monitors come
+/// and go.
+///
+/// Reading it once at startup is not enough. A monitor that is asleep when the
+/// daemon starts is simply absent from the compositor's answer, and the daemon
+/// then spends its whole life believing the desktop is a monitor short — which
+/// puts the release edge in the middle of the screen and bounces the cursor
+/// back to the sender from there. That is not hypothetical: it is how this
+/// broke in the field, on a desktop whose second monitor had gone to sleep.
+///
+/// The emulation backends only ever need the size, so they get a handle on
+/// exactly that, and it is updated in place rather than by re-creating
+/// emulation — which on GNOME would mean another portal dialog.
+#[derive(Clone, Default)]
+pub(crate) struct SharedLayout {
+    layout: Rc<RefCell<Option<ScreenLayout>>>,
+    size: input_emulation::ScreenSize,
+}
+
+impl SharedLayout {
+    pub(crate) fn new(layout: Option<ScreenLayout>) -> Self {
+        let shared = Self::default();
+        shared.set(layout);
+        shared
+    }
+
+    pub(crate) fn get(&self) -> Option<ScreenLayout> {
+        self.layout.borrow().clone()
+    }
+
+    /// The handle the emulation backends hold.
+    pub(crate) fn size(&self) -> input_emulation::ScreenSize {
+        self.size.clone()
+    }
+
+    fn set(&self, layout: Option<ScreenLayout>) {
+        self.size.set(layout.as_ref().map(ScreenLayout::size));
+        *self.layout.borrow_mut() = layout;
+    }
+}
+
+/// Follow the compositor's monitor layout for as long as the daemon runs.
+///
+/// No-op off the libei receiver build, or if the compositor doesn't offer the
+/// signal — the startup value then stands, as it did before.
+#[cfg(all(unix, not(target_os = "macos"), feature = "libei_emulation"))]
+pub(crate) fn watch(shared: SharedLayout) {
+    tokio::task::spawn_local(mutter::watch(shared));
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"), feature = "libei_emulation")))]
+pub(crate) fn watch(_shared: SharedLayout) {}
+
 /// Position `frac` of the way along an axis spanning `size` px from `origin`,
 /// clamped to the last on-screen pixel.
 fn along(origin: i32, size: u32, frac: f32) -> f32 {
@@ -233,8 +287,11 @@ pub(crate) async fn detect() -> Option<ScreenLayout> {
 /// simply leaves the config pair in charge.
 #[cfg(all(unix, not(target_os = "macos"), feature = "libei_emulation"))]
 mod mutter {
-    use super::{LogicalMonitor, MonitorMode, ScreenLayout};
-    use ashpd::zbus::{Connection, zvariant::OwnedValue};
+    use super::{LogicalMonitor, MonitorMode, ScreenLayout, SharedLayout};
+    use ashpd::zbus::{
+        Connection, MatchRule, MessageStream, message::Type as MessageType, zvariant::OwnedValue,
+    };
+    use futures::StreamExt;
     use std::collections::HashMap;
 
     const DEST: &str = "org.gnome.Mutter.DisplayConfig";
@@ -261,6 +318,41 @@ mod mutter {
                 None
             }
         }
+    }
+
+    /// Re-read the layout every time gnome-shell says the monitors changed —
+    /// plugged, unplugged, woken, rearranged.
+    pub(super) async fn watch(shared: SharedLayout) {
+        let mut signals = match monitors_changed().await {
+            Ok(signals) => signals,
+            Err(e) => {
+                log::warn!("not following monitor changes ({IFACE}: {e})");
+                return;
+            }
+        };
+        while signals.next().await.is_some() {
+            let layout = detect().await;
+            if layout == shared.get() {
+                continue;
+            }
+            match &layout {
+                Some(layout) => log::info!("monitors changed, screen layout: {layout}"),
+                None => log::warn!("monitors changed and the layout is now unknown"),
+            }
+            shared.set(layout);
+        }
+    }
+
+    async fn monitors_changed() -> Result<MessageStream, ashpd::zbus::Error> {
+        let rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(DEST)?
+            .path(PATH)?
+            .interface(IFACE)?
+            .member("MonitorsChanged")?
+            .build();
+        let connection = Connection::session().await?;
+        MessageStream::for_match_rule(rule, &connection, None).await
     }
 
     async fn try_detect() -> Result<Option<ScreenLayout>, ashpd::zbus::Error> {
