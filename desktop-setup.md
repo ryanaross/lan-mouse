@@ -282,8 +282,18 @@ The source of truth is [`linux-indicator/lan-mouse-indicator`](linux-indicator/l
 in the repo — edit there, then reinstall with
 `sudo install -m755 linux-indicator/lan-mouse-indicator /usr/local/bin/`.
 
-Menu: **Restart** / **Stop** the service, **View logs**, **Send clipboard →
-peer** / **Paste received text** (text transfer, see §10), **Quit indicator**.
+Menu: **Start** / **Stop** the service, **Send clipboard → peer** / **Paste
+received text** (text transfer, see §10), **View logs**, **Quit indicator**.
+
+- **Start** and **Stop** replace the old single **Restart** entry, and each is
+  greyed out when it doesn't apply, so the menu doubles as a status readout.
+- The stopped state uses a bundled icon,
+  [`linux-indicator/lan-mouse-stopped.svg`](linux-indicator/lan-mouse-stopped.svg),
+  installed alongside the script with
+  `sudo install -m644 linux-indicator/lan-mouse-stopped.svg /usr/local/share/icons/`.
+  The generic `dialog-error` it replaced was indistinguishable from every other
+  failing tray icon. If the file is missing the indicator shows no stopped icon
+  at all, so install both together.
 
 - **View logs** opens the journal (`journalctl --user -u lan-mouse.service -f`)
   in a terminal emulator. The earlier version launched `journalctl` with no

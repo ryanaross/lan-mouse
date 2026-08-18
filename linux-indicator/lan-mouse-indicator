@@ -13,6 +13,7 @@ from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator3
 UNIT = "lan-mouse.service"
 BIN = "/usr/local/bin/lan-mouse"
 INBOX = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "lan-mouse-inbox")
+STOPPED_ICON = "/usr/local/share/icons/lan-mouse-stopped.svg"
 
 # last inbox mtime we auto-copied, so we only react to *new* received text
 _last_inbox_mtime = None
@@ -93,9 +94,9 @@ def view_logs():
             elif term == "konsole":
                 subprocess.Popen([term, "-e", "bash", "-c", cmd])
             else:
-                subprocess.Popen([term, "-e", "bash -c '{}'".format(cmd)])
+                subprocess.Popen([term, "-e", "bash", "-c", cmd])
             return
-    subprocess.Popen(["notify-send", "lan-mouse", "no terminal emulator found for logs"])
+    notify("No terminal emulator found for logs")
 
 def send_clipboard():
     # Portal-free text transfer: read the local clipboard (NOT the portal) and
@@ -126,11 +127,17 @@ def add(label, fn):
     mi.connect("activate", lambda _w: fn())
     menu.append(mi)
 
-add("Restart", lambda: subprocess.Popen(["systemctl", "--user", "restart", UNIT]))
-add("Stop", lambda: subprocess.Popen(["systemctl", "--user", "stop", UNIT]))
-add("View logs", view_logs)
+start_item = Gtk.MenuItem(label="Start")
+start_item.connect("activate", lambda _w: subprocess.Popen(["systemctl", "--user", "start", UNIT]))
+menu.append(start_item)
+
+stop_item = Gtk.MenuItem(label="Stop")
+stop_item.connect("activate", lambda _w: subprocess.Popen(["systemctl", "--user", "stop", UNIT]))
+menu.append(stop_item)
+
 menu.append(Gtk.SeparatorMenuItem())
 add("Send clipboard → peer", send_clipboard)
+add("View logs", view_logs)
 menu.append(Gtk.SeparatorMenuItem())
 add("Quit indicator", Gtk.main_quit)
 menu.show_all()
@@ -139,10 +146,13 @@ ind.set_menu(menu)
 def update():
     ok = is_active()
     ind.set_icon_full(
-        "input-mouse" if ok else "dialog-error",
-        "lan-mouse running" if ok else "lan-mouse stopped",
+        "input-mouse" if ok else STOPPED_ICON,
+        "Lan Mouse: running" if ok else "Lan Mouse: stopped",
     )
-    status.set_label("lan-mouse: {}".format("running" if ok else "stopped"))
+    ind.set_title("Lan Mouse: {}".format("running" if ok else "stopped"))
+    status.set_label("Lan Mouse: {}".format("running" if ok else "stopped"))
+    start_item.set_sensitive(not ok)
+    stop_item.set_sensitive(ok)
     auto_copy_new_inbox()
     return True
 
